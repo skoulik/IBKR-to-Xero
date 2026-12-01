@@ -170,7 +170,7 @@ def test_monthly_waits_for_the_month_to_close(run):
     _add(run)
     run("fetch", answers=["2026-11-13", ""])
     code, text = run("export")
-    assert code == 0 and "once IBKR closes 2026-11-30" in text
+    assert code == 0 and "2026-11-01 to 2026-11-30, is not ready at IBKR" in text
 
 
 def test_exporting_a_range_again_asks_first(run, tmp_path):

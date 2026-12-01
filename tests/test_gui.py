@@ -18,11 +18,11 @@ pytest.importorskip("PySide6")
 # and the test would then fail on the missing qtbot fixture instead of skipping.
 pytest.importorskip("pytestqt.plugin")
 
-from ibkr_to_xero.gui import MainWindow  # noqa: E402
+from ibkr_to_xero.gui import ConvertPage  # noqa: E402
 
 
 def test_gui_conversion_reaches_done(statement_csv, tmp_path, qtbot):
-    window = MainWindow()
+    window = ConvertPage()
     qtbot.addWidget(window)
 
     # Select the statement and target a scratch output dir (not examples/).

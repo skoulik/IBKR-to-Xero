@@ -1,70 +1,40 @@
-"""Desktop GUI companion for the converter.
+"""The window's tab converting one downloaded statement, as the window did before the store.
 
-A one-shot window over the same engine the CLI uses: choose (or drop) a
-statement, get the report and links to the output files. Same contract as the
-CLI — reconcile or write nothing. This is a thin view; all logic lives in
-``engine.run``.
+One-shot over the same engine the CLI uses: choose (or drop) a statement, get the
+report and links to the output files. Same contract as the CLI — reconcile or
+write nothing. This is a thin view; all logic lives in ``engine.run``.
 
-Implements: AD-061, AD-001, AD-062, AD-074
+Implements: AD-061, AD-001
 """
 
 from __future__ import annotations
 
 import subprocess
 import sys
-from importlib import resources
-from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
 
-try:
-    from PySide6.QtCore import QObject, Qt, QThread, QUrl, Signal, Slot
-    from PySide6.QtGui import (
-        QDesktopServices,
-        QDragEnterEvent,
-        QDropEvent,
-        QFontDatabase,
-        QIcon,
-    )
-    from PySide6.QtWidgets import (
-        QApplication,
-        QCheckBox,
-        QFileDialog,
-        QFrame,
-        QGridLayout,
-        QHBoxLayout,
-        QLabel,
-        QLineEdit,
-        QMenu,
-        QMessageBox,
-        QProgressBar,
-        QPushButton,
-        QStackedWidget,
-        QTextBrowser,
-        QVBoxLayout,
-        QWidget,
-    )
-except ImportError as exc:  # pragma: no cover - exercised only without PySide6
-    raise ImportError(
-        "The ibkr2xero GUI requires PySide6. Install it with: "
-        "pip install ibkr-to-xero[gui]"
-    ) from exc
+from PySide6.QtCore import QObject, Qt, QThread, QUrl, Signal, Slot
+from PySide6.QtGui import QDesktopServices, QDragEnterEvent, QDropEvent, QFontDatabase
+from PySide6.QtWidgets import (
+    QCheckBox,
+    QFileDialog,
+    QFrame,
+    QGridLayout,
+    QHBoxLayout,
+    QLabel,
+    QLineEdit,
+    QMenu,
+    QMessageBox,
+    QProgressBar,
+    QPushButton,
+    QStackedWidget,
+    QTextBrowser,
+    QVBoxLayout,
+    QWidget,
+)
 
-from .engine import RunOptions, RunResult, resolve_output_dir, run
-from .model import ReconciliationError, StatementError
-
-
-def _app_version() -> str:
-    try:
-        return version("ibkr-to-xero")
-    except PackageNotFoundError:  # running from a source tree without metadata
-        return "dev"
-
-
-def _app_icon() -> QIcon:
-    """The window/dock icon, shipped as package data (see packaging/create_icon.py)."""
-    icon = resources.files("ibkr_to_xero") / "resources" / "app-icon.png"
-    with resources.as_file(icon) as path:
-        return QIcon(str(path)) if path.is_file() else QIcon()
+from ..engine import RunOptions, RunResult, resolve_output_dir, run
+from ..model import ReconciliationError, StatementError
 
 
 class ConversionWorker(QObject):
@@ -99,15 +69,12 @@ class ConversionWorker(QObject):
             self.finished.emit()
 
 
-class MainWindow(QWidget):
-    """Single window with four states: Idle, Busy, Done, Error."""
+class ConvertPage(QWidget):
+    """The tab in four states: Idle, Busy, Done, Error."""
 
     def __init__(self) -> None:
         super().__init__()
-        self.setWindowTitle(f"ibkr2xero {_app_version()}")
-        self.setWindowIcon(_app_icon())
         self.setAcceptDrops(True)
-        self.resize(640, 480)
 
         self._statement_path: Path | None = None
         self._thread: QThread | None = None
@@ -129,7 +96,7 @@ class MainWindow(QWidget):
     def _build_idle_page(self) -> QWidget:
         page = QWidget()
         layout = QVBoxLayout(page)
-        layout.setContentsMargins(24, 24, 24, 24)
+        layout.setContentsMargins(12, 10, 12, 10)
         layout.setSpacing(16)
 
         self._drop_zone = QLabel(self._DROP_PROMPT)
@@ -211,7 +178,7 @@ class MainWindow(QWidget):
     def _build_busy_page(self) -> QWidget:
         page = QWidget()
         layout = QVBoxLayout(page)
-        layout.setContentsMargins(24, 24, 24, 24)
+        layout.setContentsMargins(12, 10, 12, 10)
         layout.addStretch(1)
         layout.addWidget(QLabel("Converting…", alignment=Qt.AlignCenter))
         progress = QProgressBar()
@@ -223,7 +190,7 @@ class MainWindow(QWidget):
     def _build_result_page(self) -> QWidget:
         page = QWidget()
         layout = QVBoxLayout(page)
-        layout.setContentsMargins(24, 24, 24, 24)
+        layout.setContentsMargins(12, 10, 12, 10)
         layout.setSpacing(12)
 
         self._report_view = QTextBrowser()
@@ -449,22 +416,3 @@ class MainWindow(QWidget):
             return
         event.acceptProposedAction()
         self._load_statement(paths[0])
-
-
-def main() -> int:
-    if sys.platform == "win32":
-        # Without an explicit AppUserModelID the taskbar groups the window under
-        # the host interpreter and shows its icon instead of ours.
-        import ctypes
-
-        ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("skoulik.ibkr2xero")
-
-    app = QApplication.instance() or QApplication(sys.argv)
-    app.setWindowIcon(_app_icon())
-    window = MainWindow()
-    window.show()
-    return app.exec()
-
-
-if __name__ == "__main__":
-    sys.exit(main())

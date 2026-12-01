@@ -346,7 +346,7 @@ def test_monthly_exports_whole_months_newest_first(ops):
     assert (rows[0][0], rows[-1][0]) == ("2026-10-01", "2026-10-30")
     assert ops.ledger.settings().exported_through == {"USD": D(2026, 10, 31)}
     nothing = ops.export()
-    assert nothing.files == [] and "once IBKR closes 2026-11-30" in nothing.report
+    assert nothing.files == [] and "2026-11-01 to 2026-11-30, is not ready at IBKR" in nothing.report
     assert ops.status().next_period == (D(2026, 11, 1), D(2026, 11, 30))
 
 
@@ -592,6 +592,10 @@ def test_status(ops):
         "My IBKR", YEAR_BEFORE, THURSDAY, 1, True)
     assert status.to_ask == ["USD"] and status.exported_through == {}
     assert (status.granularity, status.next_period) == ("monthly", (D(2026, 11, 1), D(2026, 11, 30)))
+    assert (status.last_fetched, status.available_to, status.next_export) == (
+        SATURDAY, THURSDAY, None)  # nothing new until a Xero date is given
+    ops.set_xero_dates({"USD": D(2026, 9, 30)})
+    assert ops.status().next_export == (D(2026, 10, 1), D(2026, 10, 31))
 
 
 def test_documents_folder_exists():

@@ -136,6 +136,7 @@ class LedgerSettings:
     xero_balances: dict[str, Decimal] = field(default_factory=dict)
     gst_rate: Decimal = DEFAULT_GST_RATE
     granularity: str = "monthly"
+    last_fetched: dt.datetime | None = None  # when a fetch last ran to the end, aware
 
 
 class _Lock:
@@ -621,6 +622,7 @@ def _settings_to_json(settings: LedgerSettings) -> dict:
         "xero_balances": {code: str(amount) for code, amount in settings.xero_balances.items()},
         "gst_rate": str(settings.gst_rate),
         "granularity": settings.granularity,
+        "last_fetched": None if settings.last_fetched is None else settings.last_fetched.isoformat(),
     }
 
 
@@ -652,6 +654,12 @@ def _settings_from_json(document: dict) -> LedgerSettings:
     gst_rate = defaults.gst_rate if rate is None else Decimal(rate)
     if not (isinstance(rate, (str, type(None))) and 0 <= gst_rate < 1):
         raise ValueError(f"not a GST rate: {rate!r}")
+    fetched = document.get("last_fetched")
+    if not isinstance(fetched, (str, type(None))):
+        raise ValueError(f"not a time: {fetched!r}")
+    last_fetched = None if fetched is None else dt.datetime.fromisoformat(fetched)
+    if last_fetched is not None and last_fetched.tzinfo is None:
+        raise ValueError(f"a time without its zone: {fetched!r}")
     granularity = document.get("granularity", defaults.granularity)
     if granularity not in GRANULARITIES:
         raise ValueError(f"not a granularity: {granularity!r}")
@@ -665,4 +673,5 @@ def _settings_from_json(document: dict) -> LedgerSettings:
         xero_balances={c: Decimal(b) for c, b in balances.items()},
         gst_rate=gst_rate,
         granularity=granularity,
+        last_fetched=last_fetched,
     )

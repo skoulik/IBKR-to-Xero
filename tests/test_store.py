@@ -265,6 +265,7 @@ def test_settings_round_trip(store, folder):
         xero_balances={"AUD": Decimal("-1234.56")},
         gst_rate=Decimal("0.15"),
         granularity="weekly",
+        last_fetched=dt.datetime(2026, 12, 1, 22, 15, tzinfo=dt.timezone.utc),
     )
     main.save_settings(settings)
     assert Store.open(folder, "correct horse").ledger(main.id).settings() == settings
@@ -289,6 +290,8 @@ def test_settings_from_an_older_file_take_defaults(store):
         {"format": 1, "xero_balances": {"AUD": "a lot"}},
         {"format": 1, "xero_balances": {"AUD": 12.5}},
         {"format": 1, "granularity": "daily"},
+        {"format": 1, "last_fetched": "2026-12-01T22:15:00"},  # no zone
+        {"format": 1, "last_fetched": "yesterday"},
         {"format": 1, "flex_token": 123},
     ],
 )

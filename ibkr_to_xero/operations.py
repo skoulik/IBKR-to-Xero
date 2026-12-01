@@ -232,6 +232,9 @@ class Status:
     to_ask: list[str]
     granularity: str
     next_period: tuple[dt.date, dt.date] | None  # the next not yet available, if any
+    last_fetched: dt.datetime | None = None  # when a fetch last ran to the end, aware
+    available_to: dt.date | None = None  # the last day IBKR may have closed (I3)
+    next_export: tuple[dt.date, dt.date] | None = None  # what a click on Export would write
 
 
 # --- The operations -------------------------------------------------------------------
@@ -326,6 +329,7 @@ class Operations:
                     if previous.end < end:
                         break  # stepped back: the days after it are not closed yet
             result = Fetched(added, db.periods()[-1].end, self._to_ask(db, settings))
+            self._mark_fetched()
         self._sync_index(settings)
         return result
 
@@ -386,6 +390,8 @@ class Operations:
                     first = db.periods()[0]
             periods = db.periods()
             result = Fetched(added, periods[-1].end, self._to_ask(db, settings))
+            if added:
+                self._mark_fetched()
         return result
 
     def check_xero_balances(self) -> list[XeroCheck]:
@@ -456,9 +462,9 @@ class Operations:
                 end = self._default_end(db, settings)
                 if end is None:
                     nxt = self._next_period(db, settings)
-                    when = f" once IBKR closes {nxt[1]}" if nxt else ""
-                    return Exported(None, [], None, "Nothing to export yet: the next period "
-                                    f"becomes available{when}.\n")
+                    which = f", {nxt[0]} to {nxt[1]}," if nxt else ""
+                    return Exported(None, [], None, f"Nothing to export yet: the next period"
+                                    f"{which} is not ready at IBKR.\n")
             marks = self._marks(settings, first)
             ranges = {
                 currency: ((start or mark + _DAY), end)
@@ -598,7 +604,21 @@ class Operations:
                 to_ask=self._to_ask(db, settings),
                 granularity=settings.granularity,
                 next_period=self._next_period(db, settings) if periods else None,
+                last_fetched=settings.last_fetched,
+                available_to=self.last_closed(),
+                next_export=self._next_export(db, settings) if periods else None,
             )
+
+    def _next_export(self, db: Database, settings: LedgerSettings) -> tuple[dt.date, dt.date] | None:
+        """What a click on Export would write: from the day after the earliest last exported
+        date to the newest period's end; None while nothing new is due."""
+        first, _ = db.stored_range()
+        end = self._default_end(db, settings)
+        marks = self._marks(settings, first)
+        if end is None or not marks or self._to_ask(db, settings):
+            return None
+        start = min(marks.values()) + _DAY
+        return (start, end) if start <= end else None
 
     def last_closed(self) -> dt.date:
         """The latest day IBKR may have closed: yesterday in New York (I3).
@@ -702,6 +722,12 @@ class Operations:
                 if name not in before:
                     self.ledger.remove_original(name)
             raise
+
+    def _mark_fetched(self) -> None:
+        """When a fetch ran to the end, whether it found anything new or not; under the
+        ledger's lock, which the operation holds."""
+        settings = self.ledger.settings()
+        self.ledger.save_settings(dataclasses.replace(settings, last_fetched=self._now()))
 
     def _to_ask(self, db: Database, settings: LedgerSettings) -> list[str]:
         return [c for c in db.currencies() if c not in settings.exported_through]
