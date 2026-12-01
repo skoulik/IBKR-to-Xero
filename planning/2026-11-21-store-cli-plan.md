@@ -183,6 +183,8 @@ ibkr2xero start-over                               a new store; the old one set 
   gains the status `discarded`. *Declined:* leaving unanswered files pending while their lines
   are exported again — no question asked, but the same lines would then sit in two pending
   files, and importing and confirming both would put them into Xero twice, unnoticed.
+  *Superseded by [D73](2026-12-01-gui-store-plan.md#d73) (2026-12-01): nothing asks whether a
+  file was imported.*
 - <a id="d68"></a>**D68 — An export's folder and files are named for the account** *(Sergei,
   2026-11-21; names what D14 left open)*. A folder per account under the user's Documents
   (Windows: the Documents known folder, wherever it has been moved), a subfolder per export,
@@ -202,7 +204,9 @@ ibkr2xero start-over                               a new store; the old one set 
   export's files in DIR instead. *Why the account in the file name:* with two accounts each
   holding USD, files picked from a list in Xero's import dialog say which is which. The one-shot
   conversion keeps its plain `{CCY}.csv`. *Declined:* plain `{CCY}.csv` in the per-account
-  folders, and one flat folder of exports named `<date> <account>`.
+  folders, and one flat folder of exports named `<date> <account>`. *Since
+  [D73](2026-12-01-gui-store-plan.md#d73) (2026-12-01) an export's folder is `<date made> <from>
+  to <to>`, re-exports no longer being a kind of their own.*
 - <a id="d69"></a>**D69 — The store always joins up** *(Sergei, 2026-11-21; widens D5's
   check)*. Per IB account, the stored periods cover every day from the first to the last with
   no gap or overlap — a catch-up starts the day after the stored end, a fetch back ends the day

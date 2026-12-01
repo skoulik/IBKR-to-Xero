@@ -6,7 +6,7 @@ Convert Interactive Brokers account data into **per-currency** transaction CSVs 
 bank-statement import format (`templates/StatementImportTemplate.csv`). Two sources: an
 **Activity Statement** CSV downloaded from Client Portal, converted one at a time; and
 **Activity Flex Query** reports fetched from IBKR's Flex Web Service into an encrypted local
-store, from which whatever has not been imported yet is exported (M-FLEX). How it is built is
+store, from which whatever has not been exported yet is exported (M-FLEX). How it is built is
 [ARCHITECTURE.md](ARCHITECTURE.md); how each decision was reached is in [planning/](planning/).
 
 ## Hard requirements
@@ -24,9 +24,11 @@ store, from which whatever has not been imported yet is exported (M-FLEX). How i
 - [ ] **M-FLEX — Flex fetch into a local store** ([plan](planning/2026-11-11-flex-store-plan.md)).
       Steps 1–5 are done: the typed model, the Flex front end and validator, the Flex
       client, the store, and the CLI's commands over it.
-  - [ ] Step 6 — the GUI, then a release
-        ([D15](planning/2026-11-11-flex-store-plan.md#d15)); the README's section on fetching
-        comes with it.
+  - [ ] Step 6 ([plan](planning/2026-12-01-gui-store-plan.md)). First 6a: exports read only
+        the database, cover report dates and keep only the last date exported; MTM dated from
+        the Statement of Funds; a balance at a date. This also fixes a first run exporting a
+        year's MTM and rounding that Xero partly holds. Then 6b, the GUI, and a release; the
+        README's section on fetching comes with it.
   - [ ] Before that release: the GUI and the CLI in one folder over shared files
         ([D56](planning/2026-11-14-earlier-decisions.md#d56); AD-069, AD-076, AD-077);
         `keyring` checked in the frozen build on both platforms — `ibkr2xero password

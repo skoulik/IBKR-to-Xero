@@ -36,7 +36,10 @@ work can start.*
   day still in progress.
 - <a id="d3"></a>**D3 — Synthetic rows per stored period.** `MTM`, `GST` and `ROUNDING` lines are worked
   out per fetch period, so an export over several periods carries one of each per period.
-  Shorter periods also make GST attribution to specific fee rows easier.
+  Shorter periods also make GST attribution to specific fee rows easier. *Revised for the
+  store by [D70](2026-12-01-gui-store-plan.md#d70) (2026-12-01): MTM is dated from the
+  Statement of Funds, an export makes its own `ROUNDING`, and the store has no period-end
+  `GST` line.*
 - <a id="d4"></a>**D4 — Pushing to Xero (M5) is out of scope here.** It is more than a bank feed: a trade
   touches several Xero accounts. Sergei's own setup, for when M5 is planned — and possibly
   the model a full integration will require: each stock is an inventory item with its own
@@ -68,7 +71,9 @@ work can start.*
   tool rebuilds it from the originals.
   *One exception:* the record of what has been exported (D10) cannot be rebuilt from the
   originals, so it lives apart from the derived tables and survives a rebuild — losing it
-  would let the next export re-send transactions already in Xero.
+  would let the next export re-send transactions already in Xero. *Since
+  [D73](2026-12-01-gui-store-plan.md#d73) (2026-12-01) that record is a date per currency in
+  `ledger.enc`, and `exports.db` is gone.*
 - <a id="d7"></a>**D7 — A hidden per-user folder holding several ledgers.** The store lives in the
   platform's per-user application-data location, not a folder the user picks. It holds
   any number of ledgers (D20), each kept separately; the CLI and the GUI select which one
@@ -80,7 +85,9 @@ work can start.*
   imported. *Gap:* the mark is an own date, while transactions are counted by report date
   (D5) — a backdated transaction reported after the mark but dated before it is ambiguous.
   A restore treats transactions reported after the mark as not imported, and lists the
-  ones dated before it for the user to check against Xero.
+  ones dated before it for the user to check against Xero. *Since
+  [D73](2026-12-01-gui-store-plan.md#d73) (2026-12-01) the restore is that mark entered again,
+  with Xero's balance on it if the user gives it.*
 - <a id="d8"></a>**D8 — Encrypted at rest: the originals, the databases, everything.** Every file of
   ours is compressed with `zlib` (standard library) and then encrypted — never the other
   way round, since ciphertext does not compress. Flex XML compresses about 18× (a year of
@@ -127,7 +134,9 @@ work can start.*
   exported again. Confirmation is per file, since each currency's CSV goes to its own Xero
   bank account and one can be imported without another. Re-exporting a range regardless
   of the record is always possible. Later (M5) the tool could check Xero itself instead
-  of asking.
+  of asking. *Revised by [D73](2026-12-01-gui-store-plan.md#d73) (2026-12-01): an export
+  covers a range of report dates, only the last date exported is kept, and nothing is
+  confirmed.*
 - <a id="d11"></a>**D11 — Flex reports in XML.** Named attributes, a transaction ID on every row, a fixed
   structure to read against; Flex CSV would be a layout of its own to learn anyway, and
   the stored copies are encrypted, so a spreadsheet-readable format buys the user nothing.
@@ -137,6 +146,8 @@ work can start.*
   feature as the restore after a forgotten password (D7, D9), written and tested once. A user with
   nothing in Xero gives a start date instead and nothing counts as imported. Fetching goes
   back in chunks of up to 365 days, with the cash continuity check across each boundary.
+  *Since [D73](2026-12-01-gui-store-plan.md#d73) (2026-12-01) the dates are the last dates
+  exported, and Xero's balance on each is asked too, optionally, and checked.*
 - <a id="d13"></a>**D13 — Currencies are discovered by fetching first.** The first run fetches the last 365
   days (one request) and asks about each currency in its Cash Report — those with activity
   or a balance that year. If the earliest date given is further back, it fetches backwards
@@ -358,7 +369,8 @@ unchanged byte for byte against `examples/`.
 5. **CLI** — fetch (incl. manual re-fetch), export, confirm, ledgers (D15). Its plan:
    [2026-11-21-store-cli-plan.md](2026-11-21-store-cli-plan.md). *Done 2026-11-21*
    (`operations.py`, `store_cli.py`; checked live).
-6. **GUI**, then release (D15).
+6. **Exports independent of fetching** (D70, D73), **then the GUI**, then release (D15). Its
+   plan: [2026-12-01-gui-store-plan.md](2026-12-01-gui-store-plan.md).
 
 ## Established from real Flex exports (2026-11-12)
 
