@@ -1,9 +1,11 @@
-; Implements: AD-071
+; Implements: AD-071, AD-077
 ;
 ; Build with:
 ;   ISCC.exe /DMyAppVersion=1.2.3 packaging\windows\installer.iss
 ;
-; The two PyInstaller builds live under build\release\windows\dist.
+; The PyInstaller folder, both programs over one _internal, is
+; build\release\windows\dist\IBKR to Xero. It is always installed whole; the
+; choices are the GUI's shortcuts and the CLI on PATH.
 ;
 ; Kept compatible with Inno Setup 6.0. Newer compilers warn that the "x64"
 ; architecture identifier is deprecated in favour of "x64compatible"; that
@@ -57,34 +59,30 @@ Compression=lzma2/ultra64
 SolidCompression=yes
 WizardStyle=modern
 
-[Types]
-Name: "full"; Description: "Full installation"
-Name: "custom"; Description: "Custom installation"; Flags: iscustom
-
-[Components]
-Name: "gui"; Description: "Desktop GUI"; Types: full custom
-Name: "cli"; Description: "Command-line tool (ibkr2xero)"; Types: full custom
-
 [Tasks]
-Name: "desktopicon"; Description: "Create a &desktop shortcut"; GroupDescription: "Additional shortcuts:"; Components: gui; Flags: unchecked
-Name: "addtopath"; Description: "Add the command-line tool to the &PATH"; GroupDescription: "Command-line access:"; Components: cli
+Name: "startmenuicon"; Description: "Create a &Start menu shortcut"; GroupDescription: "Shortcuts:"
+Name: "desktopicon"; Description: "Create a &desktop shortcut"; GroupDescription: "Shortcuts:"; Flags: unchecked
+Name: "addtopath"; Description: "Add the command-line tool, {#MyCliExeName}, to the &PATH"; GroupDescription: "Command-line access:"
+
+[InstallDelete]
+; An upgrade replaces the runtime whole: files of an earlier version that this
+; one no longer has would otherwise stay beside the new ones.
+Type: filesandordirs; Name: "{app}\_internal"
 
 [Files]
-Source: "..\..\build\release\windows\dist\gui\IBKR to Xero\*"; DestDir: "{app}"; Components: gui; Flags: ignoreversion recursesubdirs createallsubdirs
-Source: "..\..\build\release\windows\dist\cli\{#MyCliExeName}"; DestDir: "{app}"; Components: cli; Flags: ignoreversion
-; Installed unconditionally so Add/Remove Programs has an icon even when only
-; one component is selected.
+Source: "..\..\build\release\windows\dist\IBKR to Xero\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
+; The icon Add/Remove Programs shows.
 Source: "..\..\assets\{#MyIconName}"; DestDir: "{app}"; Flags: ignoreversion
 
 [Icons]
-Name: "{group}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; Components: gui
-Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; Components: gui; Tasks: desktopicon
+Name: "{group}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; Tasks: startmenuicon
+Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; Tasks: desktopicon
 
 [Run]
 ; runasoriginaluser matters for machine-wide installs: without it the app would
 ; inherit Setup's elevation, and Explorer cannot drag-and-drop into an elevated
 ; window (UIPI blocks it).
-Filename: "{app}\{#MyAppExeName}"; Description: "Launch {#MyAppName}"; Components: gui; Flags: nowait postinstall skipifsilent runasoriginaluser
+Filename: "{app}\{#MyAppExeName}"; Description: "Launch {#MyAppName}"; Flags: nowait postinstall skipifsilent runasoriginaluser
 
 [Code]
 const
@@ -158,25 +156,20 @@ begin
   RegDeleteKeyIfEmpty(EnvironmentRoot, AppKey);
 end;
 
+{ An upgrade that unticks the PATH task takes off the entry an earlier install
+  added; one the user added by hand is not this installer's to remove. }
 procedure CurStepChanged(CurStep: TSetupStep);
 begin
-  if (CurStep = ssPostInstall) and WizardIsTaskSelected('addtopath') then
-    AddCliToPath;
+  if CurStep = ssPostInstall then begin
+    if WizardIsTaskSelected('addtopath') then
+      AddCliToPath
+    else
+      RemoveCliFromPath;
+  end;
 end;
 
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
 begin
   if CurUninstallStep = usUninstall then
     RemoveCliFromPath;
-end;
-
-function NextButtonClick(CurPageID: Integer): Boolean;
-begin
-  Result := True;
-  if (CurPageID = wpSelectComponents) and
-     (not WizardIsComponentSelected('gui')) and
-     (not WizardIsComponentSelected('cli')) then begin
-    MsgBox('Select at least one component to install.', mbError, MB_OK);
-    Result := False;
-  end;
 end;

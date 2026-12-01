@@ -82,8 +82,10 @@ currency.
 
 Grab the installer for your platform from the
 [latest release](https://github.com/skoulik/IBKR-to-Xero/releases/latest). Each one bundles
-its own Python runtime, and lets you choose the desktop app, the `ibkr2xero` command-line
-tool, or both.
+its own Python runtime and installs the desktop app with the `ibkr2xero` command-line tool
+beside it. You choose whether a terminal finds the tool — on Windows the program folder is
+added to `PATH`, on macOS `/usr/local/bin/ibkr2xero` links into the app — and, on Windows,
+which shortcuts the app gets.
 
 | Platform | File |
 |---|---|
@@ -109,7 +111,8 @@ sudo pkgutil --forget com.skoulik.ibkr-to-xero.gui
 sudo pkgutil --forget com.skoulik.ibkr-to-xero.cli
 ```
 
-The app alone can simply be dragged to the Trash. The `pkgutil --forget` lines just clear
+Dragging the app to the Trash removes the command-line tool as well, leaving its link in
+`/usr/local/bin` pointing at nothing. The `pkgutil --forget` lines just clear
 the receipt database, so skipping them leaves nothing working behind. Neither
 platform stores settings or application data anywhere else — your output CSVs are the only
 other files, wherever you chose to write them.

@@ -1,0 +1,10 @@
+#!/bin/sh
+# Implements: AD-076
+# The package's "Command-line tool" choice: ibkr2xero on the PATH, as a link to
+# the CLI inside the app, which finds its runtime through the link. Made here
+# rather than shipped as a payload, so that Installer never applies a payload's
+# ownership to an existing /usr/local. -f replaces the standalone binary that
+# 0.2.0 installed there.
+set -e
+mkdir -p /usr/local/bin
+ln -sfh "/Applications/IBKR to Xero.app/Contents/MacOS/ibkr2xero" /usr/local/bin/ibkr2xero

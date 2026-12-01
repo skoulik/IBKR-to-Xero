@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Implements: AD-070
+# Implements: AD-069, AD-070, AD-076
 set -euo pipefail
 
 if [[ $# -ne 1 ]]; then
@@ -11,36 +11,29 @@ VERSION="$1"
 BUILD_ROOT="build/release/macos"
 DIST_ROOT="$BUILD_ROOT/dist"
 STAGE_ROOT="$BUILD_ROOT/stage"
+SCRIPTS_ROOT="$BUILD_ROOT/scripts"
 PACKAGES_ROOT="$BUILD_ROOT/packages"
 RESOURCES_ROOT="$BUILD_ROOT/resources"
 RELEASE_ROOT="release"
 BUNDLE_ID="com.skoulik.ibkr-to-xero"
+APP="$DIST_ROOT/IBKR to Xero.app"
 # Signing is optional, so a local build works without the identities. When
 # MACOS_APP_IDENTITY / MACOS_INSTALLER_IDENTITY name identities (by SHA-1: the
 # signing keychain holds several certificates with the same common name) in an
-# unlocked keychain on the search list, the app and the CLI are signed with the
-# hardened runtime and the product package with the Installer identity, ready
-# for notarisation. MACOS_KEYCHAIN, if set, is passed to productbuild.
+# unlocked keychain on the search list, the app is signed with the hardened
+# runtime - the spec reads MACOS_APP_IDENTITY - and the product package with
+# the Installer identity, ready for notarisation. MACOS_KEYCHAIN, if set, is
+# passed to productbuild.
 APP_IDENTITY="${MACOS_APP_IDENTITY:-}"
 INSTALLER_IDENTITY="${MACOS_INSTALLER_IDENTITY:-}"
 KEYCHAIN="${MACOS_KEYCHAIN:-}"
-PYI_SIGN=()
 PRODUCT_SIGN=()
-if [[ -n "$APP_IDENTITY" ]]; then
-  # PyInstaller signs every collected binary inside-out with the hardened
-  # runtime and a secure timestamp - including those packed into the onefile
-  # CLI, which are signed before being embedded.
-  PYI_SIGN=(--codesign-identity "$APP_IDENTITY")
-fi
 if [[ -n "$INSTALLER_IDENTITY" ]]; then
   PRODUCT_SIGN=(--sign "$INSTALLER_IDENTITY" --timestamp)
   if [[ -n "$KEYCHAIN" ]]; then
     PRODUCT_SIGN+=(--keychain "$KEYCHAIN")
   fi
 fi
-# PyInstaller resolves --icon relative to the spec file, which --specpath puts
-# inside the build tree, so it has to be absolute.
-ICON="$PWD/assets/ibkr-to-xero.icns"
 # Apple silicon only: Intel Macs are not supported, and PyInstaller builds for
 # the architecture it runs on (PySide6 has no universal2 wheels).
 if [[ "$(uname -m)" != "arm64" ]]; then
@@ -49,76 +42,71 @@ if [[ "$(uname -m)" != "arm64" ]]; then
 fi
 ARCH="arm64"
 
+# The spec reads the version from the installed package; the package's name
+# must say the same.
+INSTALLED=$(python -c "from importlib.metadata import version; print(version('ibkr-to-xero'))")
+if [[ "$INSTALLED" != "$VERSION" ]]; then
+  echo "Asked to build $VERSION, but the installed ibkr-to-xero is $INSTALLED. Reinstall it." >&2
+  exit 1
+fi
+
 rm -rf "$BUILD_ROOT"
 mkdir -p \
   "$DIST_ROOT" \
-  "$STAGE_ROOT/gui/Applications" \
-  "$STAGE_ROOT/cli/usr/local/bin" \
+  "$STAGE_ROOT/Applications" \
+  "$SCRIPTS_ROOT" \
   "$PACKAGES_ROOT" \
   "$RESOURCES_ROOT" \
   "$RELEASE_ROOT"
 
-# The GUI app bundle and the CLI are intentionally separate entry points. Both
-# embed their Python runtime and dependencies, so neither needs Python
-# installed. --collect-data picks up the dock icon shipped as package data.
-python -m PyInstaller --noconfirm --clean --noupx \
-  --specpath "$BUILD_ROOT" \
-  --workpath "$BUILD_ROOT/work-gui" \
-  --distpath "$DIST_ROOT/gui" \
-  --name "IBKR to Xero" \
-  --windowed --onedir \
-  --icon "$ICON" \
-  --osx-bundle-identifier "$BUNDLE_ID" \
-  ${PYI_SIGN[@]+"${PYI_SIGN[@]}"} \
-  --copy-metadata ibkr-to-xero \
-  --collect-data ibkr_to_xero \
-  packaging/entrypoints/gui.py
+# One app, both programs in Contents/MacOS over one runtime:
+# packaging/ibkr-to-xero.spec.
+python -m PyInstaller --noconfirm --clean \
+  --workpath "$BUILD_ROOT/work" \
+  --distpath "$DIST_ROOT" \
+  packaging/ibkr-to-xero.spec
 
-python -m PyInstaller --noconfirm --clean --noupx \
-  --specpath "$BUILD_ROOT" \
-  --workpath "$BUILD_ROOT/work-cli" \
-  --distpath "$DIST_ROOT/cli" \
-  --name ibkr2xero \
-  --onefile \
-  --icon "$ICON" \
-  ${PYI_SIGN[@]+"${PYI_SIGN[@]}"} \
-  --copy-metadata ibkr-to-xero \
-  --collect-data ibkr_to_xero \
-  packaging/entrypoints/cli.py
+# The CLI beside the GUI makes PyInstaller mark the app background-only unless
+# the spec overrides it, and nothing else would show it: the app would merely
+# open behind other windows, with no Dock icon.
+if [[ "$(plutil -extract LSBackgroundOnly raw -o - "$APP/Contents/Info.plist")" != "false" ]]; then
+  echo "The app is marked background-only: check LSBackgroundOnly in the spec." >&2
+  exit 1
+fi
 
 if [[ -n "$APP_IDENTITY" ]]; then
-  codesign --verify --deep --strict --verbose=2 "$DIST_ROOT/gui/IBKR to Xero.app"
-  codesign --verify --strict --verbose=2 "$DIST_ROOT/cli/ibkr2xero"
+  codesign --verify --deep --strict --verbose=2 "$APP"
 fi
 
 # ditto, not cp -R: it keeps the bundle's symlinks and extended attributes
 # exactly as signed.
-ditto "$DIST_ROOT/gui/IBKR to Xero.app" "$STAGE_ROOT/gui/Applications/IBKR to Xero.app"
-cp "$DIST_ROOT/cli/ibkr2xero" "$STAGE_ROOT/cli/usr/local/bin/ibkr2xero"
-chmod 755 "$STAGE_ROOT/cli/usr/local/bin/ibkr2xero"
+ditto "$APP" "$STAGE_ROOT/Applications/IBKR to Xero.app"
+cp packaging/macos/cli-postinstall "$SCRIPTS_ROOT/postinstall"
+chmod 755 "$SCRIPTS_ROOT/postinstall"
 cp LICENSE "$RESOURCES_ROOT/LICENSE"
 
 # Bundles are relocatable by default: if a previous copy of the app has been
 # moved out of /Applications, the installer would silently update it there
-# instead. Pin the install location.
-pkgbuild --analyze --root "$STAGE_ROOT/gui" "$BUILD_ROOT/gui-component.plist"
+# instead - and the CLI's link would point at nothing. Pin the install location.
+pkgbuild --analyze --root "$STAGE_ROOT" "$BUILD_ROOT/gui-component.plist"
 /usr/libexec/PlistBuddy -c "Set :0:BundleIsRelocatable false" "$BUILD_ROOT/gui-component.plist"
 
-# Component packages become the selectable choices in the macOS Installer's
-# Customize screen. The final product package remains a single download.
+# Component packages become the choices in the macOS Installer's Customize
+# screen. The final product package remains a single download.
 pkgbuild \
-  --root "$STAGE_ROOT/gui" \
+  --root "$STAGE_ROOT" \
   --component-plist "$BUILD_ROOT/gui-component.plist" \
   --identifier "$BUNDLE_ID.gui" \
   --version "$VERSION" \
   --install-location / \
   "$PACKAGES_ROOT/IBKR-to-Xero-GUI.pkg"
 
+# The CLI is the app's own: this package installs no file, only the link to it.
 pkgbuild \
-  --root "$STAGE_ROOT/cli" \
+  --nopayload \
+  --scripts "$SCRIPTS_ROOT" \
   --identifier "$BUNDLE_ID.cli" \
   --version "$VERSION" \
-  --install-location / \
   "$PACKAGES_ROOT/IBKR-to-Xero-CLI.pkg"
 
 PRODUCT="$RELEASE_ROOT/IBKR-to-Xero-$VERSION-macos-$ARCH.pkg"

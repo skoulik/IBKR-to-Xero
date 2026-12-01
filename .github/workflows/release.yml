@@ -105,6 +105,14 @@ jobs:
         shell: pwsh
         run: .\packaging\windows\build-installer.ps1 -Version ${{ needs.check.outputs.version }}
 
+      # The CLI as the installer ships it: a console program in the shared
+      # folder, finding its runtime in _internal beside it. Implements: AD-069, AD-072
+      - name: Smoke-test the built CLI
+        shell: pwsh
+        run: |
+          & 'build\release\windows\dist\IBKR to Xero\ibkr2xero.exe' --help
+          if ($LASTEXITCODE -ne 0) { throw "ibkr2xero --help failed with exit code $LASTEXITCODE." }
+
       - name: Upload to the draft release
         if: needs.check.outputs.release == 'true'
         shell: pwsh
@@ -210,15 +218,20 @@ jobs:
           spctl --assess --type install -vvv "$PKG"
 
       # The hardened runtime is the likeliest thing to break a PyInstaller
-      # build: the onefile CLI unpacks and loads its libraries at run time, and
-      # the GUI loads Qt's. Run both from the shipped package's payload.
+      # build, and the CLI is reached through /usr/local/bin's link, from which
+      # it has to find the app's runtime. Run both from the shipped package's
+      # payload, the CLI through a link as the installed one is.
+      # Implements: AD-069, AD-072, AD-076
       - name: Smoke-test the packaged CLI and app
         run: |
           PKG=$(ls release/IBKR-to-Xero-*-macos-*.pkg)
           EXPANDED="$RUNNER_TEMP/expanded"
           pkgutil --expand-full "$PKG" "$EXPANDED"
-          "$EXPANDED/IBKR-to-Xero-CLI.pkg/Payload/usr/local/bin/ibkr2xero" --help
-          APP_BIN="$EXPANDED/IBKR-to-Xero-GUI.pkg/Payload/Applications/IBKR to Xero.app/Contents/MacOS/IBKR to Xero"
+          MACOS_DIR="$EXPANDED/IBKR-to-Xero-GUI.pkg/Payload/Applications/IBKR to Xero.app/Contents/MacOS"
+          mkdir -p "$RUNNER_TEMP/bin"
+          ln -s "$MACOS_DIR/ibkr2xero" "$RUNNER_TEMP/bin/ibkr2xero"
+          "$RUNNER_TEMP/bin/ibkr2xero" --help
+          APP_BIN="$MACOS_DIR/IBKR to Xero"
           "$APP_BIN" > "$RUNNER_TEMP/gui.log" 2>&1 &
           GUI_PID=$!
           sleep 20

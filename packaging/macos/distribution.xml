@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <installer-gui-script minSpecVersion="2">
   <title>IBKR to Xero</title>
-  <!-- Implements: AD-070 -->
+  <!-- Implements: AD-070, AD-076 -->
   <!-- Apple silicon only: on an Intel Mac, Installer refuses up front instead
        of installing an app that cannot run there. -->
   <options customize="always" require-scripts="false" hostArchitectures="arm64"/>
@@ -10,8 +10,8 @@
   <allowed-os-versions>
     <os-version min="14.4"/>
   </allowed-os-versions>
-  <!-- Both components install into system locations (/Applications and
-       /usr/local/bin), so only the system domain makes sense. -->
+  <!-- The app goes to /Applications and the CLI's link to /usr/local/bin, both
+       system locations, so only the system domain makes sense. -->
   <domains enable_anywhere="false" enable_currentUserHome="false" enable_localSystem="true"/>
   <license file="LICENSE"/>
   <choices-outline>
@@ -19,13 +19,14 @@
     <line choice="cli"/>
   </choices-outline>
 
-  <choice id="gui" title="Desktop GUI"
-          description="Install IBKR to Xero.app in Applications."
-          start_selected="true" start_enabled="true" start_visible="true">
+  <!-- The app is always installed: the command-line tool runs from inside it. -->
+  <choice id="gui" title="IBKR to Xero"
+          description="The app, in Applications. The command-line tool is inside it."
+          start_selected="true" start_enabled="false" start_visible="true">
     <pkg-ref id="com.skoulik.ibkr-to-xero.gui"/>
   </choice>
   <choice id="cli" title="Command-line tool"
-          description="Install the ibkr2xero command in /usr/local/bin."
+          description="ibkr2xero, linked into /usr/local/bin so that a terminal finds it."
           start_selected="true" start_enabled="true" start_visible="true">
     <pkg-ref id="com.skoulik.ibkr-to-xero.cli"/>
   </choice>

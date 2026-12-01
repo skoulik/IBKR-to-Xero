@@ -31,9 +31,11 @@ store, from which whatever has not been exported yet is exported (M-FLEX). How i
         per account with *Fetch* and *Export*, the balance at a date, the first run's
         questions, and the store's settings. Next, a release; the README's section on fetching
         comes with it.
-  - [ ] Before that release: the GUI and the CLI in one folder over shared files
-        ([D56](planning/2026-11-14-earlier-decisions.md#d56); AD-069, AD-076, AD-077);
-        `keyring` checked in the frozen build on both platforms — `ibkr2xero password
+  - [ ] Before that release: the GUI and the CLI share one folder
+        ([D56](planning/2026-11-14-earlier-decisions.md#d56); AD-069, AD-076, AD-077), built
+        and installed on Windows; on macOS it is first built by a dry run of the release
+        workflow. In those frozen builds, on both platforms: a store made and a report
+        fetched, which the smoke tests do not reach, and `keyring` — `ibkr2xero password
         --remember` and a `status` after it.
   - [ ] After the GUI's live checks: delete the local `examples/flex-prototype/`, whose
         `flexfetch.py` reads the token for them.
