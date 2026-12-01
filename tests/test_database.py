@@ -1,4 +1,5 @@
-"""database.py: data.db built from kept reports, and the export record.
+"""database.py: data.db built from kept reports, and the queries exports and balances
+read it by — lines by report date, the cash at a day, the lines either side of a day.
 
 Synthetic Flex reports throughout; the real ones in examples/flex, when present,
 are checked against the converter's own output. Needs DuckDB with httpfs linked
@@ -12,7 +13,7 @@ from __future__ import annotations
 
 import datetime as dt
 import xml.etree.ElementTree as ET
-from decimal import Decimal
+from decimal import ROUND_HALF_UP, Decimal
 
 import duckdb
 import pytest
@@ -24,7 +25,7 @@ from ibkr_to_xero.model import StatementError
 from ibkr_to_xero.reconcile import reconcile
 
 from .conftest import EXAMPLES
-from .test_flex import _SECTIONS, _cash_report_row, _cash_txn, _gst, _trade
+from .test_flex import _SECTIONS, _cash_report_row, _cash_txn, _funds, _gst, _trade
 
 
 def _httpfs_linked() -> bool:
@@ -43,6 +44,7 @@ pytestmark = pytest.mark.skipif(
 
 KEY = "ab" * 32
 GST = Decimal("0.1")
+D = dt.date
 
 
 def _report(*, start="20260601", end="20260630", generated="20260701;090000",
@@ -63,8 +65,9 @@ def _report(*, start="20260601", end="20260630", generated="20260701;090000",
 
 
 def _month(month: int, *, trade_id: str, fee_id: str, starting: Decimal, fee="-1.5",
-           generated=None) -> bytes:
-    """A month with one stock purchase (5 + 1 commission) and one fee."""
+           generated=None, fee_date=None) -> bytes:
+    """A month with one stock purchase (5 + 1 commission) on the 15th and one fee,
+    dated `fee_date` (the 15th by default) and reported on the 15th."""
     first = dt.date(2026, month, 1)
     last = (first.replace(day=28) + dt.timedelta(days=4)).replace(day=1) - dt.timedelta(days=1)
     day = f"{first:%Y%m}15"
@@ -75,14 +78,15 @@ def _month(month: int, *, trade_id: str, fee_id: str, starting: Decimal, fee="-1
         CashReport=[_cash_report_row(startingCash=starting, netTradesPurchases="-5",
                                      commissions="-1", otherFees=fee, endingCash=ending)],
         Trades=[_trade(ibOrderID=trade_id, dateTime=f"{day};100000", reportDate=day)],
-        CashTransactions=[_cash_txn(transactionID=fee_id, amount=fee, dateTime=day,
-                                    settleDate=day, reportDate=day,
+        CashTransactions=[_cash_txn(transactionID=fee_id, amount=fee, dateTime=fee_date or day,
+                                    settleDate=fee_date or day, reportDate=day,
                                     description=f"MARKET DATA {month}")],
     )
 
 
 JUNE = _month(6, trade_id="901", fee_id="101", starting=Decimal(100))
 JULY = _month(7, trade_id="902", fee_id="102", starting=Decimal("92.5"))
+ALL = (D(2000, 1, 1), D(2100, 1, 1))
 
 
 class Kept(dict):
@@ -96,12 +100,12 @@ class Kept(dict):
 def db(tmp_path):
     folder = tmp_path / "O'Brien's ledger"  # an apostrophe in the path, as a user name may have
     folder.mkdir()
-    with Database.open(folder / "data.db", folder / "exports.db", KEY) as opened:
+    with Database.open(folder / "data.db", KEY) as opened:
         yield opened
 
 
-def _lines(db, to=dt.date(2026, 12, 31), **kwargs):
-    return db.unexported_lines(to, **kwargs)
+def _lines(db, start=ALL[0], end=ALL[1]):
+    return db.lines_reported({c: (start, end) for c in db.currencies()})
 
 
 def _keys(db, **kwargs):
@@ -144,7 +148,7 @@ def test_a_new_gst_rate_or_parser_version_rebuilds(db, monkeypatch):
     assert _keys(db) == ["U0000000:T:901", "U0000000:C:101"]
 
 
-def test_synthetic_and_forex_lines_have_their_own_keys(db):
+def test_forex_lines_have_their_own_keys_and_nothing_is_synthetic(db):
     forex = _report(
         CashReport=[
             _cash_report_row("AUD", startingCash=0, netTradesSales=100, endingCash=100),
@@ -156,8 +160,22 @@ def test_synthetic_and_forex_lines_have_their_own_keys(db):
     )
     Kept(fx=forex).build(db)
     assert _keys(db) == [
-        "U0000000:T:950:fx-base",
-        "U0000000:T:950:fx-quote", "U0000000:T:950:fx-fee", "ROUNDING:U0000000:20260601-20260630:USD",
+        "U0000000:T:950:fx-base", "U0000000:T:950:fx-quote", "U0000000:T:950:fx-fee",
+    ]
+    assert _lines(db)["USD"][0].amount == Decimal("-66.005")  # exact: an export rounds (D73)
+
+
+def test_mtm_lines_are_dated_and_keyed_by_contract_and_day(db):
+    mtm = _report(
+        CashReport=[_cash_report_row(startingCash=100, cashSettlingMtm="-15", endingCash="85")],
+        StmtFunds=[_funds(date="20260602", reportDate="20260602", amount="25"),
+                   _funds(date="20260603", reportDate="20260603", amount="-40")],
+    )
+    Kept(mtm=mtm).build(db)
+    lines = _lines(db)["USD"]
+    assert [(l.key, l.date, l.report_date, l.amount, l.reference) for l in lines] == [
+        ("U0000000:M:555:2026-06-02", D(2026, 6, 2), D(2026, 6, 2), Decimal("25"), "MTM"),
+        ("U0000000:M:555:2026-06-03", D(2026, 6, 3), D(2026, 6, 3), Decimal("-40"), "MTM"),
     ]
 
 
@@ -224,8 +242,8 @@ def test_periods_their_cash_lines_and_notes_are_read_back(db):
     assert db.cash(june.id, "Ending Cash") == {"USD": Decimal("92.5")}
     assert db.cash(july.id, "Starting Cash") == {"USD": Decimal("92.5")}
     assert db.currencies() == ["USD"]
+    assert db.stored_range() == (D(2026, 6, 1), D(2026, 7, 31))
     assert [line.key for line in db.period_lines(july.id)] == ["U0000000:T:902", "U0000000:C:102"]
-    assert list(db.lines_dated(dt.date(2026, 7, 1), dt.date(2026, 7, 31))) == ["USD"]
     assert db.notes(["U0000000:T:902"]) == []  # nothing to note in these months
 
 
@@ -242,28 +260,16 @@ def test_the_reconciliations_notes_are_kept(db):
     assert "folded" in note.text
 
 
-def test_a_discarded_file_is_exported_again_and_never_confirmed(db):
-    Kept(june=JUNE).build(db)
-    keys = _keys(db)
-    ids = db.record_export(dt.date(2026, 6, 30), "x", {"USD": ("USD.csv", keys)})
-    assert db.export_status(keys) == dict.fromkeys(keys, "pending")
-    assert db.has_exports()
-    db.discard(ids["USD"])
-    assert db.pending_files() == [] and db.export_status(keys) == {}
-    assert _keys(db) == keys
-    with pytest.raises(DatabaseError, match="discarded"):
-        db.confirm(ids["USD"])
-    again = db.record_export(dt.date(2026, 6, 30), "y", {"USD": ("USD.csv", keys)})
-    db.confirm(again["USD"])
-    assert db.export_status(keys) == dict.fromkeys(keys, "confirmed")
-    with pytest.raises(DatabaseError, match="confirmed"):
-        db.discard(again["USD"])
-
-
 def test_a_transaction_in_two_reports_is_refused(db):
     july_again = _month(7, trade_id="901", fee_id="102", starting=Decimal("92.5"))
     with pytest.raises(BuildFailed, match="repeats a transaction"):
         Kept(june=JUNE, july=july_again).build(db)
+
+
+def test_a_report_without_the_statement_of_funds_cannot_be_kept():
+    report = _report().replace(b"<StmtFunds />", b"")
+    with pytest.raises(StatementError, match="'Statement of Funds' is missing"):
+        read_report(report, GST)
 
 
 def test_more_places_than_the_store_keeps_rejects():
@@ -301,63 +307,56 @@ def test_trailing_zeros_past_the_scale_are_not_rounding():
     assert read_report(report, GST).lines
 
 
+# --- By report date (D73) -----------------------------------------------------------
+
+
+def test_lines_are_selected_by_report_date_per_currency(db):
+    # July's fee is dated in June, a backdated row reported on 15 July.
+    july = _month(7, trade_id="902", fee_id="102", starting=Decimal("92.5"), fee_date="20260620")
+    Kept(june=JUNE, july=july).build(db)
+    june_only = db.lines_reported({"USD": (D(2026, 6, 1), D(2026, 6, 30))})
+    assert [l.key for l in june_only["USD"]] == ["U0000000:T:901", "U0000000:C:101"]
+    july_only = db.lines_reported({"USD": (D(2026, 7, 1), D(2026, 7, 31))})
+    assert [(l.key, l.date) for l in july_only["USD"]] == [
+        ("U0000000:T:902", D(2026, 7, 15)), ("U0000000:C:102", D(2026, 6, 20))]
+    assert db.lines_reported({"USD": (D(2026, 7, 16), D(2026, 7, 31))}) == {}
+    assert db.lines_reported({"AUD": ALL}) == {}
+    assert db.lines_reported({"USD": (D(2026, 7, 2), D(2026, 7, 1))}) == {}  # empty range
+
+
+def test_the_cash_at_a_day_counts_every_line_reported_by_its_end(db):
+    Kept(june=JUNE, july=JULY).build(db)
+    assert db.cash_on(D(2026, 5, 31)) == {"USD": Decimal(100)}  # the day before the store
+    assert db.cash_on(D(2026, 6, 14)) == {"USD": Decimal(100)}
+    assert db.cash_on(D(2026, 6, 15)) == {"USD": Decimal("92.5")}  # = June's Ending Cash
+    assert db.cash_on(D(2026, 7, 31)) == {"USD": Decimal(85)}
+    for outside in (D(2026, 5, 30), D(2026, 8, 1)):
+        with pytest.raises(ValueError, match="does not reach"):
+            db.cash_on(outside)
+
+
+def test_the_lines_either_side_of_a_day(db):
+    july = _month(7, trade_id="902", fee_id="102", starting=Decimal("92.5"), fee_date="20260620")
+    Kept(june=JUNE, july=july).build(db)
+    (line,) = db.either_side(D(2026, 6, 30))["USD"]  # dated by it, reported after
+    assert (line.key, line.date, line.report_date) == ("U0000000:C:102", D(2026, 6, 20),
+                                                         D(2026, 7, 15))
+    assert db.either_side(D(2026, 6, 25))["USD"][0].key == "U0000000:C:102"
+    assert db.either_side(D(2026, 7, 31)) == {}
+
+
 # --- Opening ----------------------------------------------------------------------
 
 
-def test_the_files_are_encrypted(tmp_path):
-    with Database.open(tmp_path / "data.db", tmp_path / "exports.db", KEY) as db:
+def test_the_file_is_encrypted(tmp_path):
+    with Database.open(tmp_path / "data.db", KEY) as db:
         Kept(june=JUNE).build(db)
-    for name in ("data.db", "exports.db"):
-        content = (tmp_path / name).read_bytes()
-        assert b"MARKET DATA" not in content and b"U0000000" not in content
+    content = (tmp_path / "data.db").read_bytes()
+    assert b"MARKET DATA" not in content and b"U0000000" not in content
     with pytest.raises(DatabaseError):
-        Database.open(tmp_path / "data.db", tmp_path / "exports.db", "cd" * 32)
-    with Database.open(tmp_path / "data.db", tmp_path / "exports.db", KEY) as db:
+        Database.open(tmp_path / "data.db", "cd" * 32)
+    with Database.open(tmp_path / "data.db", KEY) as db:
         assert len(_keys(db)) == 2
-
-
-# --- The export record ------------------------------------------------------------
-
-
-def test_an_export_is_pending_until_confirmed(db):
-    Kept(june=JUNE, july=JULY).build(db)
-    june_keys = _keys(db, to=dt.date(2026, 6, 30))
-    ids = db.record_export(dt.date(2026, 6, 30), "C:/exports/2026-06", {"USD": ("USD.csv", june_keys)},
-                           created_at=dt.datetime(2026, 7, 2, 10))
-    (pending,) = db.pending_files()
-    assert (pending.id, pending.currency, pending.filename, pending.to_date) == (
-        ids["USD"], "USD", "USD.csv", dt.date(2026, 6, 30))
-    assert len(_keys(db)) == 4  # not confirmed: exported again (D10)
-    db.confirm(ids["USD"])
-    db.confirm(ids["USD"])  # twice is no error
-    assert db.pending_files() == []
-    assert _keys(db) == ["U0000000:T:902", "U0000000:C:102"]
-
-
-def test_the_export_record_survives_a_rebuild(db):
-    kept = Kept(june=JUNE, july=JULY)
-    kept.build(db)
-    ids = db.record_export(dt.date(2026, 6, 30), "x", {"USD": ("USD.csv", _keys(db, to=dt.date(2026, 6, 30)))})
-    db.confirm(ids["USD"])
-    assert kept.build(db, gst_rate=Decimal("0.15")).rebuilt
-    assert _keys(db) == ["U0000000:T:902", "U0000000:C:102"]
-
-
-def test_already_in_xero_counts_by_report_date(db):
-    Kept(june=JUNE, july=JULY).build(db)
-    assert _keys(db, imported_through={"USD": dt.date(2026, 6, 30)}) == [
-        "U0000000:T:902", "U0000000:C:102",
-    ]
-    assert len(_keys(db, imported_through={"AUD": dt.date(2026, 6, 30)})) == 4
-
-
-def test_an_export_names_only_lines_of_the_account(db):
-    Kept(june=JUNE).build(db)
-    with pytest.raises(ValueError, match="not lines"):
-        db.record_export(dt.date(2026, 6, 30), "x", {"USD": ("USD.csv", ["U0000000:T:nope"])})
-    with pytest.raises(DatabaseError):
-        db.confirm(42)
-    assert db.pending_files() == []
 
 
 # --- The real reports ---------------------------------------------------------------
@@ -368,8 +367,14 @@ def _example_reports():
     return sorted(folder.glob("*.xml")) if folder.is_dir() else []
 
 
+def _round2(value: Decimal) -> Decimal:
+    return value.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+
+
 @pytest.mark.skipif(not _example_reports(), reason="no Flex reports in examples/flex (gitignored)")
 def test_real_reports_build_to_the_converters_own_rows(tmp_path):
+    """The store's lines are the converter's rows, exact and with MTM dated: rounded, they
+    are its rows; summed, the dated MTM is its one MTM row (D70)."""
     built = 0
     for index, path in enumerate(_example_reports()):
         try:
@@ -379,12 +384,18 @@ def test_real_reports_build_to_the_converters_own_rows(tmp_path):
             continue  # a report the converter itself rejects
         folder = tmp_path / str(index)
         folder.mkdir()
-        with Database.open(folder / "data.db", folder / "exports.db", KEY) as db:
+        with Database.open(folder / "data.db", KEY) as db:
             Kept(report=path.read_bytes()).build(db)
-            lines = db.unexported_lines(statement.period_end + dt.timedelta(days=3650))
+            lines = _lines(db)
         for result in results:
-            expected = [(r.date, r.amount, r.description, r.reference) for r in result.rows]
-            got = [(l.date, l.amount, l.description, l.reference) for l in lines.get(result.currency, [])]
+            expected = [(r.date, r.amount, r.description, r.reference) for r in result.rows
+                        if r.reference not in ("MTM", "ROUNDING", "GST")]
+            stored = lines.get(result.currency, [])
+            got = [(l.date, _round2(l.amount), l.description, l.reference) for l in stored
+                   if l.reference != "MTM"]
             assert got == expected, (path.name, result.currency)
+            mtm = sum((r.amount for r in result.rows if r.reference == "MTM"), Decimal(0))
+            dated = sum((l.amount for l in stored if l.reference == "MTM"), Decimal(0))
+            assert _round2(dated) == mtm, (path.name, result.currency)
         built += 1
     assert built

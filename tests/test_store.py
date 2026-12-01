@@ -261,8 +261,10 @@ def test_settings_round_trip(store, folder):
         flex_token="123456789012345678901234",
         flex_query_id="1705412",
         accounts={"U1234567": "AUD"},
-        currencies={"AUD": dt.date(2026, 6, 30), "USD": None},
+        exported_through={"AUD": dt.date(2026, 6, 30), "USD": None},
+        xero_balances={"AUD": Decimal("-1234.56")},
         gst_rate=Decimal("0.15"),
+        granularity="weekly",
     )
     main.save_settings(settings)
     assert Store.open(folder, "correct horse").ledger(main.id).settings() == settings
@@ -283,7 +285,10 @@ def test_settings_from_an_older_file_take_defaults(store):
         {"format": 1, "gst_rate": 0.1},
         {"format": 1, "gst_rate": "1.5"},
         {"format": 1, "accounts": {"U1": "aud"}},
-        {"format": 1, "currencies": {"AUD": "30/06/2026"}},
+        {"format": 1, "exported_through": {"AUD": "30/06/2026"}},
+        {"format": 1, "xero_balances": {"AUD": "a lot"}},
+        {"format": 1, "xero_balances": {"AUD": 12.5}},
+        {"format": 1, "granularity": "daily"},
         {"format": 1, "flex_token": 123},
     ],
 )
@@ -345,7 +350,6 @@ def test_a_missing_original(store):
 def test_database_paths_and_key(store):
     main = store.add_ledger("Main")
     assert main.data_db == main.folder / "data.db"
-    assert main.exports_db == main.folder / "exports.db"
     assert main.database_key == vault.database_key(store._key)
 
 

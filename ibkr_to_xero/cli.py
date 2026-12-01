@@ -16,7 +16,7 @@ from .model import ReconciliationError, StatementError
 
 # The commands over the store (store_cli.py), imported only when one is named: the
 # store's dependencies take longer to load than a one-shot conversion does to run.
-STORE_COMMANDS = ("fetch", "export", "confirm", "refetch", "status", "account", "password",
+STORE_COMMANDS = ("fetch", "export", "balance", "refetch", "status", "account", "password",
                   "start-over")
 
 

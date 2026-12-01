@@ -209,7 +209,7 @@ Every module imports `model.py` ([AD-013](#ad-013)); those imports are not drawn
 
 | Item | Element | Design | Decisions |
 |---|---|---|---|
-| <a id="ad-040"></a>**AD-040** | Output order | Per currency: trades, corporate actions, then cash transactions by [AD-023](#ad-023)'s order, each in source order | [D28](planning/2026-11-14-earlier-decisions.md#d28) |
+| <a id="ad-040"></a>**AD-040** | Output order | Per currency: trades, corporate actions, cash transactions by [AD-023](#ad-023)'s order, then MTM rows ([AD-141](#ad-141)), each in source order | [D28](planning/2026-11-14-earlier-decisions.md#d28) |
 | <a id="ad-041"></a>**AD-041** | Trade descriptions | One grammar: `{+\|-}{qty} {symbol} [({event})] price: {price} comm: {comm} [({qualifiers})]`. Zero price or commission is left out. Codes `A` and `Ep` add the events "assigned" and "expired"; other codes stay silent. The commission shows to the cent | [D38](planning/2026-11-14-earlier-decisions.md#d38) |
 | <a id="ad-042"></a>**AD-042** | Cash trades | Stocks, options and bonds: one row in the trade's currency, proceeds plus commission | [D38](planning/2026-11-14-earlier-decisions.md#d38) |
 | <a id="ad-043"></a>**AD-043** | Futures | One row of the commission alone, worded "… commission: {amt}": the notional never moves cash, and the P/L arrives as MTM rows ([AD-141](#ad-141)) or as [AD-047](#ad-047)'s | [D31](planning/2026-11-14-earlier-decisions.md#d31) |

@@ -2,6 +2,7 @@
 the Activity Statement path on the real examples (skipped when absent)."""
 
 import collections
+import datetime as dt
 import re
 import xml.etree.ElementTree as ET
 from decimal import Decimal
@@ -9,7 +10,7 @@ from decimal import Decimal
 import pytest
 
 from ibkr_to_xero import ReconciliationError, StatementError, convert, parse_statement, reconcile
-from ibkr_to_xero.flex import CASH_COMPONENTS
+from ibkr_to_xero.flex import CASH_COMPONENTS, read_flex, to_statement
 from ibkr_to_xero.model import AssetClass, CashKind, TaxKind
 
 from .conftest import EXAMPLES
@@ -17,7 +18,20 @@ from .conftest import EXAMPLES
 # --- synthetic reports ---------------------------------------------------------
 
 _SECTIONS = ("AccountInformation", "CashReport", "Trades", "TransactionTaxes",
-             "CorporateActions", "CashTransactions", "Transfers", "SalesTaxes")
+             "CorporateActions", "CashTransactions", "Transfers", "SalesTaxes", "StmtFunds")
+
+
+def _funds(**fields):
+    """A Statement of Funds row: by default one futures contract's MTM on one day."""
+    attrs = {
+        "levelOfDetail": "Currency", "currency": "USD", "date": "20260602",
+        "reportDate": "20260602", "assetCategory": "FUT", "activityCode": "ADJ",
+        "activityDescription": "AUD 13JUL26 Position MTM", "amount": "25", "conid": "555",
+        "description": "AUD 13JUL26", "tradeID": "", "tradeCommission": "0", "tradeTax": "0",
+        "transactionID": "555",
+    }
+    attrs.update(fields)
+    return ("StatementOfFundsLine", attrs)
 
 
 def _cash_report_row(currency="USD", **amounts):
@@ -198,6 +212,123 @@ def test_gst_on_a_non_fee_rejected(tmp_path):
     ))
     with pytest.raises(StatementError, match="only GST on fees"):
         convert(statement)
+
+
+# --- the Statement of Funds: MTM dated (plan D70) ------------------------------
+
+_MTM_DAYS = [
+    _funds(date="20260602", reportDate="20260602", amount="25"),
+    _funds(date="20260603", reportDate="20260603", amount="-40"),
+    # A futures trade: its row carries the trade-day MTM and the commission.
+    _funds(date="20260604;101500", reportDate="20260604", activityCode="SELL",
+           activityDescription="Sell -1 AUD 13JUL26  Trade MTM", amount="107.53",
+           tradeID="77", tradeCommission="-2.47"),
+    # Rows of other asset classes repeat other sections and are not read.
+    _funds(assetCategory="STK", activityCode="DIV", activityDescription="XYZ dividend",
+           amount="3", conid="9"),
+]
+_MTM_REPORT = dict(
+    CashReport=[_cash_report_row(startingCash=100, cashSettlingMtm="95", endingCash="195")],
+    StmtFunds=_MTM_DAYS,
+)
+
+
+def _stored(path):
+    """A report as the store reads it: every section, the Statement of Funds included."""
+    return to_statement(ET.parse(path).getroot(), store=True)
+
+
+def test_a_one_shot_conversion_does_without_the_statement_of_funds(tmp_path):
+    statement = parse_statement(_report(tmp_path, drop=("StmtFunds",)))
+    assert statement.mtm is None
+    assert parse_statement(_report(tmp_path, **_MTM_REPORT)).mtm is None  # not read
+
+
+def test_the_store_needs_the_statement_of_funds(tmp_path):
+    with pytest.raises(StatementError, match="section 'Statement of Funds' is missing"):
+        read_flex(_report(tmp_path, drop=("StmtFunds",)).read_bytes())
+    row_tag, attrs = _funds()
+    del attrs["tradeTax"]
+    with pytest.raises(StatementError, match="'Statement of Funds' lacks field.*tradeTax"):
+        read_flex(_report(tmp_path, StmtFunds=[(row_tag, attrs)]).read_bytes())
+
+
+def test_mtm_is_read_per_contract_per_day_and_per_trade(tmp_path):
+    mtm = _stored(_report(tmp_path, **_MTM_REPORT)).mtm
+    assert [(m.id, m.date, m.report_date, m.amount) for m in mtm] == [
+        ("555:2026-06-02", dt.date(2026, 6, 2), dt.date(2026, 6, 2), Decimal("25")),
+        ("555:2026-06-03", dt.date(2026, 6, 3), dt.date(2026, 6, 3), Decimal("-40")),
+        ("T77", dt.date(2026, 6, 4), dt.date(2026, 6, 4), Decimal("110.00")),
+    ]
+    assert (mtm[0].contract, mtm[0].description) == ("AUD 13JUL26", "AUD 13JUL26 Position MTM")
+
+
+def test_a_second_days_mtm_for_one_contract_rejects(tmp_path):
+    with pytest.raises(StatementError, match="second Statement of Funds row for MTM 555:2026-06-02"):
+        read_flex(_report(tmp_path, StmtFunds=[_funds(), _funds()]).read_bytes())
+
+
+def test_an_unknown_futures_row_rejects(tmp_path):
+    with pytest.raises(StatementError, match="neither a day's Position MTM nor a trade"):
+        read_flex(_report(tmp_path, StmtFunds=[_funds(activityCode="ADJ",
+                                                       activityDescription="Something else")]
+                          ).read_bytes())
+
+
+def test_one_shot_reconciliation_sums_itemised_mtm_into_one_row(tmp_path):
+    statement = _stored(_report(tmp_path, **_MTM_REPORT))
+    (result,) = reconcile(statement, convert(statement))
+    assert [(r.date, r.amount, r.reference) for r in result.rows] == [
+        (dt.date(2026, 6, 30), Decimal("95.00"), "MTM")]
+
+
+def test_the_stores_reconciliation_keeps_mtm_dated_and_unrounded(tmp_path):
+    statement = _stored(_report(tmp_path, **_MTM_REPORT))
+    (result,) = reconcile(statement, convert(statement), for_store=True)
+    assert [(r.date, r.amount, r.reference, r.source_id) for r in result.rows] == [
+        (dt.date(2026, 6, 2), Decimal("25"), "MTM", "555:2026-06-02"),
+        (dt.date(2026, 6, 3), Decimal("-40"), "MTM", "555:2026-06-03"),
+        (dt.date(2026, 6, 4), Decimal("110.00"), "MTM", "T77"),
+    ]
+    assert result.notes == ["Cash Settling MTM 95 in 3 dated row(s)"]
+
+
+def test_mtm_rows_must_add_up_to_the_component(tmp_path):
+    report = dict(_MTM_REPORT, CashReport=[_cash_report_row(startingCash=100, cashSettlingMtm="90",
+                                                           endingCash="190")])
+    statement = _stored(_report(tmp_path, **report))
+    with pytest.raises(ReconciliationError, match="section 'MTM' transactions sum to 95.00"):
+        reconcile(statement, convert(statement), for_store=True)
+
+
+def test_the_store_keeps_no_rounding_row(tmp_path):
+    statement = _stored(_report(
+        tmp_path, CashReport=[_cash_report_row(startingCash=100, otherFees="-1.005",
+                                               endingCash="98.995")],
+        CashTransactions=[_cash_txn(amount="-1.005")],
+    ))
+    (one_shot,) = reconcile(statement, convert(statement))
+    assert [r.reference for r in one_shot.rows] == ["", "ROUNDING"]
+    (stored,) = reconcile(statement, convert(statement), for_store=True)
+    assert [(r.amount, r.reference) for r in stored.rows] == [(Decimal("-1.005"), "")]
+
+
+def test_the_store_rejects_gst_no_row_carries(tmp_path):
+    statement = _stored(_report(
+        tmp_path, CashReport=[_cash_report_row(startingCash=100, otherFees="-1.5",
+                                               salesTax="-0.15", endingCash="98.35")],
+        CashTransactions=[_cash_txn()],
+    ))
+    (one_shot,) = reconcile(statement, convert(statement))
+    assert [r.reference for r in one_shot.rows] == ["", "GST"]
+    with pytest.raises(ReconciliationError, match="carried by no row"):
+        reconcile(statement, convert(statement), for_store=True)
+
+
+def test_the_store_needs_mtm_itemised(tmp_path):
+    statement = parse_statement(_report(tmp_path))
+    with pytest.raises(StatementError, match="needs its Statement of Funds"):
+        reconcile(statement, convert(statement), for_store=True)
 
 
 # --- equivalence with the Activity Statement on the real examples -------------

@@ -21,6 +21,9 @@ PAYEE = "Interactive Brokers"
 # column ("Total", "Total in USD", "Base Currency Summary", "") is an aggregate.
 CURRENCY_RE = re.compile(r"^[A-Z]{3}$")
 
+# The section of MTM rows (convert.py), checked against Cash Settling MTM (reconcile.py).
+MTM_SECTION = "MTM"
+
 
 class StatementError(Exception):
     """The input statement is malformed or uses an unsupported format."""
@@ -169,6 +172,23 @@ class TaxItem(Record):
     taxed_id: str | None = None
 
 
+@dataclass(frozen=True)
+class MtmEntry(Record):
+    """A dated part of Cash Settling MTM, as the Flex Statement of Funds itemises it.
+
+    id: "<contract ID>:<date>" for a day's variation on one contract,
+    "T<trade ID>" for a futures trade's trade-day part (plan D70).
+
+    Implements: AD-139
+    """
+
+    date: dt.date
+    currency: str
+    contract: str
+    description: str
+    amount: Decimal
+
+
 @dataclass
 class Statement:
     """One statement period, as every front end delivers it.
@@ -176,7 +196,9 @@ class Statement:
     Records keep source order within each list. cash_report maps currency ->
     Cash Report component -> amount, components named as in the Activity
     Statement ("Starting Cash", "Trades (Sales)", ...); the base-currency
-    summary is not included.
+    summary is not included. mtm is None when the source does not itemise
+    Cash Settling MTM (an Activity Statement, a Flex report without its
+    Statement of Funds).
 
     Implements: AD-021
     """
@@ -190,6 +212,7 @@ class Statement:
     cash_txns: list[CashTxn] = field(default_factory=list)
     tax_items: list[TaxItem] = field(default_factory=list)
     cash_report: dict[str, dict[str, Decimal]] = field(default_factory=dict)
+    mtm: list[MtmEntry] | None = None
 
 
 @dataclass
@@ -203,7 +226,7 @@ class OutputRow:
     amount: Decimal  # unrounded; rounding happens once, during reconciliation
     description: str
     payee: str = PAYEE
-    reference: str = ""  # "" for real transactions, "MTM"/"ROUNDING" for synthetic
+    reference: str = ""  # the instrument or row tag: STOCK, FX, CORP, MTM, GST, ROUNDING, ...
     source_section: str = ""  # statement section the row came from (not written to CSV)
     source_id: str = ""  # the record it came from; "" for synthetic rows (not written)
     leg: str = ""  # a forex trade's "fx-base", "fx-quote" or "fx-fee" (not written)

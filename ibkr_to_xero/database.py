@@ -1,15 +1,15 @@
-"""A ledger's databases: data.db, built from its kept reports, and exports.db, the export record.
+"""A ledger's database, data.db, built from its kept reports, and the queries an
+export and a balance read it by.
 
 data.db is derived and disposable (plan D6): it records the parser version,
 schema and GST rate it was built with, and when any of them moves it is built
-again from the reports the store keeps. exports.db records what has been
-exported (D10) and is never rebuilt, so it refers to lines by keys that stay
-the same across rebuilds (D18). Both are DuckDB files that DuckDB encrypts
-(D8, D22). Amounts are DECIMAL(38,11) (D18); DuckDB would round a longer value
-silently, so such a value rejects its report instead.
+again from the reports the store keeps. Its lines are exact and dated, none
+synthetic (D70); exports read them by report date (D73). It is a DuckDB file
+that DuckDB encrypts (D8, D22). Amounts are DECIMAL(38,11) (D18); DuckDB would
+round a longer value silently, so such a value rejects its report instead.
 
 This is the only module that knows DuckDB. It knows nothing of folders or
-passwords: the store hands it two paths and a key, and the caller holds the
+passwords: the store hands it a path and a key, and the caller holds the
 ledger's lock while it is open (D21).
 
 Implements: AD-107
@@ -20,7 +20,7 @@ from __future__ import annotations
 import datetime as dt
 import os
 import tempfile
-from collections.abc import Callable, Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field
 from decimal import Context, Decimal
 from pathlib import Path
@@ -29,18 +29,17 @@ import duckdb
 
 from .convert import convert
 from .flex import PARSER_VERSION, read_flex
-from .model import OutputRow, ReconciliationError, Statement, StatementError
+from .model import MTM_SECTION, OutputRow, ReconciliationError, Statement, StatementError
 from .reconcile import reconcile
 
-SCHEMA_VERSION = 2  # 2: the reconciliation's notes
-EXPORTS_SCHEMA_VERSION = 1
+SCHEMA_VERSION = 3  # 2: the reconciliation's notes; 3: MTM dated, no synthetic lines
 
 _SCALE = 11  # DECIMAL(38,11): Flex's at most 9 places, and two guard places (D18)
 _TOO_LARGE = Decimal(10) ** 27  # 38 digits less the 11 after the point
 _STEP = Decimal(1).scaleb(-_SCALE)
 _WIDE = Context(prec=80)  # room to quantize any value below _TOO_LARGE exactly
 _CHUNK = 500  # rows per multi-row INSERT; executemany is far slower in DuckDB
-_SYNTHETIC = ("MTM", "GST", "ROUNDING")
+_DAY = dt.timedelta(days=1)
 _LINE_COLUMNS = "l.key, l.currency, l.date, l.report_date, l.amount, l.description, l.reference"
 
 # Only the httpfs linked into our build, never one downloaded or found on disk (D22).
@@ -78,6 +77,10 @@ CREATE TABLE {db}.tax_item (
     id VARCHAR NOT NULL, period INTEGER NOT NULL, account VARCHAR NOT NULL, report_date DATE,
     datetime TIMESTAMP NOT NULL, currency VARCHAR NOT NULL, kind VARCHAR NOT NULL,
     symbol VARCHAR NOT NULL, amount DECIMAL(38,11) NOT NULL, taxed_id VARCHAR);
+CREATE TABLE {db}.mtm (
+    id VARCHAR NOT NULL, period INTEGER NOT NULL, account VARCHAR NOT NULL, report_date DATE,
+    date DATE NOT NULL, currency VARCHAR NOT NULL, contract VARCHAR NOT NULL,
+    description VARCHAR NOT NULL, amount DECIMAL(38,11) NOT NULL);
 CREATE TABLE {db}.line (
     key VARCHAR PRIMARY KEY, period INTEGER NOT NULL, account VARCHAR NOT NULL,
     currency VARCHAR NOT NULL, position INTEGER NOT NULL, date DATE NOT NULL,
@@ -86,17 +89,6 @@ CREATE TABLE {db}.line (
 CREATE TABLE {db}.note (
     period INTEGER NOT NULL, account VARCHAR NOT NULL, currency VARCHAR NOT NULL,
     position INTEGER NOT NULL, text VARCHAR NOT NULL);
-"""
-
-_EXPORTS_SCHEMA = """
-CREATE TABLE exports.meta (key VARCHAR PRIMARY KEY, value VARCHAR NOT NULL);
-CREATE TABLE exports.export (
-    id INTEGER PRIMARY KEY, created_at TIMESTAMP NOT NULL, to_date DATE NOT NULL,
-    folder VARCHAR NOT NULL);
-CREATE TABLE exports.export_file (
-    id INTEGER PRIMARY KEY, export INTEGER NOT NULL, currency VARCHAR NOT NULL,
-    filename VARCHAR NOT NULL, status VARCHAR NOT NULL, confirmed_at TIMESTAMP);
-CREATE TABLE exports.exported_line (line_key VARCHAR NOT NULL, export_file INTEGER NOT NULL);
 """
 
 
@@ -110,7 +102,7 @@ class BuildFailed(DatabaseError):
 
 @dataclass(frozen=True)
 class Line:
-    """One Xero row as data.db keeps it.
+    """One Xero row as data.db keeps it: exact, dated, and dated by report too.
 
     Implements: AD-112
     """
@@ -164,19 +156,6 @@ class Note:
 
 
 @dataclass(frozen=True)
-class ExportFile:
-    """A file of an export still waiting to be confirmed as imported (D10)."""
-
-    id: int
-    export_id: int
-    created_at: dt.datetime
-    to_date: dt.date
-    folder: str
-    currency: str
-    filename: str
-
-
-@dataclass(frozen=True)
 class BuildResult:
     rebuilt: bool
     added: int
@@ -192,14 +171,14 @@ def read_report(data: bytes, gst_rate: Decimal) -> Report:
     """
     flex = read_flex(data)
     statement = flex.statement
-    results = reconcile(statement, convert(statement), gst_rate=gst_rate)
+    results = reconcile(statement, convert(statement), gst_rate=gst_rate, for_store=True)
     report_dates = _report_dates(statement)
     lines: list[tuple[Line, int, str | None]] = []
     notes = [(result.currency, note) for result in results for note in result.notes]
     for result in results:
         for position, row in enumerate(result.rows):
-            key, kind = _line_key(statement, result.currency, row)
-            report_date = report_dates.get((kind, row.source_id)) if kind else None
+            key, kind = _line_key(statement, row)
+            report_date = report_dates.get((kind, row.source_id))
             line = Line(
                 key=key,
                 currency=result.currency,
@@ -219,7 +198,7 @@ def read_report(data: bytes, gst_rate: Decimal) -> Report:
 
 
 class Database:
-    """A ledger's data.db and exports.db, open on one connection.
+    """A ledger's data.db, open on a connection of its own.
 
     Implements: AD-111
     """
@@ -230,14 +209,12 @@ class Database:
         self._key = key
 
     @classmethod
-    def open(cls, data_path: str | os.PathLike[str], exports_path: str | os.PathLike[str], key: str) -> Database:
+    def open(cls, data_path: str | os.PathLike[str], key: str) -> Database:
         """Implements: AD-111"""
         con = duckdb.connect(config=_CONFIG)
         try:
             _attach(con, Path(data_path), "data", key)
-            _attach(con, Path(exports_path), "exports", key)
             database = cls(con, Path(data_path), key)
-            database._prepare_exports()
         except duckdb.Error as error:
             con.close()
             raise DatabaseError(f"The account's database could not be opened: {error}") from None
@@ -373,25 +350,6 @@ class Database:
         ).fetchall()
         return [Line(*row) for row in rows]
 
-    def lines_dated(self, start: dt.date, end: dt.date) -> dict[str, list[Line]]:
-        """Per currency, in output order, every line dated from `start` to `end` (D10's re-export).
-
-        Implements: AD-116
-        """
-        rows = self._con.execute(
-            f"""
-            SELECT {_LINE_COLUMNS} FROM data.line l JOIN data.period p ON l.period = p.id
-            WHERE l.date BETWEEN ? AND ?
-            ORDER BY l.currency, p.from_date, l.account, l.position
-            """,
-            [start, end],
-        ).fetchall()
-        out: dict[str, list[Line]] = {}
-        for row in rows:
-            line = Line(*row)
-            out.setdefault(line.currency, []).append(line)
-        return out
-
     def notes(self, keys: Iterable[str]) -> list[Note]:
         """The reconciliation's notes on the periods and currencies these lines come from."""
         keys = list(keys)
@@ -409,167 +367,85 @@ class Database:
         ).fetchall()
         return [Note(*row) for row in rows]
 
-    # --- The export record ------------------------------------------------------
+    # --- By report date (D73) -----------------------------------------------------
 
-    def unexported_lines(
-        self, to_date: dt.date, imported_through: Mapping[str, dt.date] | None = None
-    ) -> dict[str, list[Line]]:
-        """Per currency, in output order, the lines an export up to `to_date` holds (D10, D12).
+    def lines_reported(self, ranges: Mapping[str, tuple[dt.date, dt.date]]) -> dict[str, list[Line]]:
+        """Per currency, in output order, the lines reported from its first day to its last.
 
         Implements: AD-116
         """
-        imported_through = imported_through or {}
+        ranges = {c: r for c, r in ranges.items() if r[0] <= r[1]}
+        if not ranges:
+            return {}
         rows = self._con.execute(
             f"""
-            SELECT {_LINE_COLUMNS}
-            FROM data.line l JOIN data.period p ON l.period = p.id
-            WHERE l.date <= ? AND l.key NOT IN (
-                SELECT e.line_key FROM exports.exported_line e
-                JOIN exports.export_file f ON e.export_file = f.id
-                WHERE f.status = 'confirmed')
+            SELECT {_LINE_COLUMNS} FROM data.line l JOIN data.period p ON l.period = p.id
+            WHERE l.currency IN (SELECT unnest(?)) AND l.report_date BETWEEN ? AND ?
             ORDER BY l.currency, p.from_date, l.account, l.position
             """,
-            [to_date],
+            [sorted(ranges), min(r[0] for r in ranges.values()),
+             max(r[1] for r in ranges.values())],
         ).fetchall()
         out: dict[str, list[Line]] = {}
         for row in rows:
             line = Line(*row)
-            through = imported_through.get(line.currency)
-            if through is not None and line.report_date <= through:
-                continue  # already in Xero before the store began (D7, D12)
+            start, end = ranges[line.currency]
+            if start <= line.report_date <= end:
+                out.setdefault(line.currency, []).append(line)
+        return out
+
+    def cash_on(self, day: dt.date) -> dict[str, Decimal]:
+        """Per currency, IBKR's cash at the end of `day`: the first stored period's Starting
+        Cash, per IB account, plus every line reported by then, exact.
+
+        Implements: AD-116
+        """
+        first, last = self.stored_range()
+        if first is None or not first - _DAY <= day <= last:
+            raise ValueError(f"the stored data does not reach {day}")
+        rows = self._con.execute(
+            """
+            WITH first_period AS (
+                SELECT p.id FROM data.period p
+                WHERE p.superseded_by IS NULL AND p.from_date = (
+                    SELECT min(q.from_date) FROM data.period q
+                    WHERE q.superseded_by IS NULL AND q.account = p.account))
+            SELECT currency, sum(amount) FROM (
+                SELECT c.currency, c.amount FROM data.cash_report c
+                WHERE c.component = 'Starting Cash' AND c.period IN (SELECT id FROM first_period)
+                UNION ALL
+                SELECT l.currency, l.amount FROM data.line l WHERE l.report_date <= ?)
+            GROUP BY currency ORDER BY currency
+            """,
+            [day],
+        ).fetchall()
+        return {currency: amount for currency, amount in rows}
+
+    def either_side(self, day: dt.date) -> dict[str, list[Line]]:
+        """Per currency, the lines dated by `day` and reported after it, and those reported by
+        it and dated after: what a balance by transaction date differs by.
+
+        Implements: AD-116
+        """
+        rows = self._con.execute(
+            f"""
+            SELECT {_LINE_COLUMNS} FROM data.line l JOIN data.period p ON l.period = p.id
+            WHERE (l.date <= ? AND l.report_date > ?) OR (l.report_date <= ? AND l.date > ?)
+            ORDER BY l.currency, l.date, p.from_date, l.account, l.position
+            """,
+            [day, day, day, day],
+        ).fetchall()
+        out: dict[str, list[Line]] = {}
+        for row in rows:
+            line = Line(*row)
             out.setdefault(line.currency, []).append(line)
         return out
 
-    def record_export(
-        self,
-        to_date: dt.date,
-        folder: str,
-        files: Mapping[str, tuple[str, Sequence[str]]],
-        *,
-        created_at: dt.datetime | None = None,
-    ) -> dict[str, int]:
-        """Record an export: per currency its file name and line keys, all pending.
-
-        Implements: AD-116
-        """
-        keys = [key for _, file_keys in files.values() for key in file_keys]
-        if keys:
-            known = {
-                row[0]
-                for row in self._con.execute(
-                    "SELECT key FROM data.line WHERE key IN (SELECT unnest(?))", [keys]
-                ).fetchall()
-            }
-            unknown = sorted(set(keys) - known)
-            if unknown:
-                raise ValueError(f"not lines of this account: {', '.join(unknown[:5])}")
-        created_at = created_at or dt.datetime.now().replace(microsecond=0)
-        self._con.execute("BEGIN TRANSACTION")
-        try:
-            export_id = self._next_id("exports.export")
-            _insert(self._con, "exports.export", [(export_id, created_at, to_date, folder)])
-            file_id = self._next_id("exports.export_file")
-            ids: dict[str, int] = {}
-            for currency, (filename, file_keys) in sorted(files.items()):
-                _insert(
-                    self._con,
-                    "exports.export_file",
-                    [(file_id, export_id, currency, filename, "pending", None)],
-                )
-                _insert(self._con, "exports.exported_line", [(key, file_id) for key in file_keys])
-                ids[currency] = file_id
-                file_id += 1
-            self._con.execute("COMMIT")
-        except BaseException:
-            self._con.execute("ROLLBACK")
-            raise
-        return ids
-
-    def pending_files(self) -> list[ExportFile]:
-        """Implements: AD-116"""
-        rows = self._con.execute(
-            """
-            SELECT f.id, e.id, e.created_at, e.to_date, e.folder, f.currency, f.filename
-            FROM exports.export_file f JOIN exports.export e ON f.export = e.id
-            WHERE f.status = 'pending' ORDER BY f.id
-            """
-        ).fetchall()
-        return [ExportFile(*row) for row in rows]
-
-    def confirm(self, file_id: int, *, when: dt.datetime | None = None) -> None:
-        """Mark a file imported into Xero; its lines are not exported again (D10).
-
-        Implements: AD-116
-        """
-        found = self._con.execute(
-            "SELECT status FROM exports.export_file WHERE id = ?", [file_id]
+    def stored_range(self) -> tuple[dt.date | None, dt.date | None]:
+        """The first and last days the periods in use cover."""
+        return self._con.execute(
+            "SELECT min(from_date), max(to_date) FROM data.period WHERE superseded_by IS NULL"
         ).fetchone()
-        if found is None:
-            raise DatabaseError(f"There is no exported file {file_id}.")
-        if found[0] == "confirmed":
-            return
-        if found[0] == "discarded":
-            raise DatabaseError(f"Exported file {file_id} was discarded; it cannot be confirmed.")
-        when = when or dt.datetime.now().replace(microsecond=0)
-        self._con.execute(
-            "UPDATE exports.export_file SET status = 'confirmed', confirmed_at = ? WHERE id = ?",
-            [when, file_id],
-        )
-
-    def discard(self, file_id: int) -> None:
-        """Mark a pending file not imported: its lines are exported again, and it can
-        never be confirmed (D67).
-
-        Implements: AD-116
-        """
-        found = self._con.execute(
-            "SELECT status FROM exports.export_file WHERE id = ?", [file_id]
-        ).fetchone()
-        if found is None:
-            raise DatabaseError(f"There is no exported file {file_id}.")
-        if found[0] == "confirmed":
-            raise DatabaseError(f"Exported file {file_id} was confirmed; it cannot be discarded.")
-        self._con.execute(
-            "UPDATE exports.export_file SET status = 'discarded' WHERE id = ?", [file_id]
-        )
-
-    def export_status(self, keys: Iterable[str]) -> dict[str, str]:
-        """Of these lines, those in an exported file: "confirmed", else "pending".
-
-        Implements: AD-116
-        """
-        keys = list(keys)
-        if not keys:
-            return {}
-        rows = self._con.execute(
-            """
-            SELECT e.line_key, max(CASE f.status WHEN 'confirmed' THEN 2 ELSE 1 END)
-            FROM exports.exported_line e JOIN exports.export_file f ON e.export_file = f.id
-            WHERE f.status IN ('confirmed', 'pending') AND e.line_key IN (SELECT unnest(?))
-            GROUP BY e.line_key
-            """,
-            [keys],
-        ).fetchall()
-        return {key: "confirmed" if rank == 2 else "pending" for key, rank in rows}
-
-    def has_exports(self) -> bool:
-        """Whether anything has ever been exported."""
-        (count,) = self._con.execute("SELECT count(*) FROM exports.export").fetchone()
-        return count > 0
-
-    def _prepare_exports(self) -> None:
-        if not _has_table(self._con, "exports", "meta"):
-            self._con.execute(_EXPORTS_SCHEMA)
-            _insert(self._con, "exports.meta", [("schema_version", str(EXPORTS_SCHEMA_VERSION))])
-            return
-        found = self._con.execute(
-            "SELECT value FROM exports.meta WHERE key = 'schema_version'"
-        ).fetchone()
-        if found is None or found[0] != str(EXPORTS_SCHEMA_VERSION):
-            raise DatabaseError(
-                f"The export record is of version {found and found[0]!r}, "
-                "which this version cannot read."
-            )
 
 
 # --- Building, one report at a time ----------------------------------------------
@@ -709,6 +585,11 @@ def _write_report(con: duckdb.DuckDBPyConnection, db: str, entry: _Placed) -> No
          x.amount, x.taxed_id)
         for x in statement.tax_items
     ])
+    _insert(con, f"{db}.mtm", [
+        (m.id, period, account, m.report_date, m.date, m.currency, m.contract, m.description,
+         m.amount)
+        for m in statement.mtm or ()
+    ])
     try:
         _insert(con, f"{db}.line", [
             (line.key, period, account, line.currency, position, line.date, line.report_date,
@@ -726,24 +607,23 @@ def _write_report(con: duckdb.DuckDBPyConnection, db: str, entry: _Placed) -> No
     ])
 
 
-def _line_key(statement: Statement, currency: str, row: OutputRow) -> tuple[str, str | None]:
+def _line_key(statement: Statement, row: OutputRow) -> tuple[str, str]:
     """A line's key, the same in every rebuild (D18), and the kind of record it came from.
+    Every line comes from a record: the store keeps no synthetic line (D70).
 
     Implements: AD-113
     """
-    account = statement.account
     if not row.source_id:
-        if row.reference not in _SYNTHETIC:
-            raise StatementError(f"a row names no record: {row.description!r}")
-        span = f"{statement.period_start:%Y%m%d}-{statement.period_end:%Y%m%d}"
-        return f"{row.reference}:{account}:{span}:{currency}", None
+        raise StatementError(f"a row names no record: {row.description!r}")
     if row.source_section == "Trades":
         kind = "T"
     elif row.source_section == "Corporate Actions":
         kind = "A"
+    elif row.source_section == MTM_SECTION:
+        kind = "M"
     else:
         kind = "C"  # a cash transaction, named by its kind
-    key = f"{account}:{kind}:{row.source_id}"
+    key = f"{statement.account}:{kind}:{row.source_id}"
     return (f"{key}:{row.leg}" if row.leg else key), kind
 
 
@@ -752,6 +632,7 @@ def _report_dates(statement: Statement) -> dict[tuple[str, str], dt.date | None]
     dates.update({("T", t.id): t.report_date for t in statement.trades})
     dates.update({("A", a.id): a.report_date for a in statement.corporate_actions})
     dates.update({("C", c.id): c.report_date for c in statement.cash_txns})
+    dates.update({("M", m.id): m.report_date for m in statement.mtm or ()})
     return dates
 
 
@@ -768,6 +649,7 @@ def _check_numbers(statement: Statement, lines: list[tuple[Line, int, str | None
     values += [(c.where, c.amount) for c in statement.cash_txns]
     values += [(a.where, a.proceeds) for a in statement.corporate_actions]
     values += [(x.where, x.amount) for x in statement.tax_items]
+    values += [(m.where, m.amount) for m in statement.mtm or ()]
     values += [(line.key, line.amount) for line, _, _ in lines]
     for where, value in values:
         if value is None:

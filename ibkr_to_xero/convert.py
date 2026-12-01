@@ -25,6 +25,7 @@ from decimal import Decimal
 from .gst import fee_gst
 from .model import (
     CURRENCY_RE,
+    MTM_SECTION,
     AssetClass,
     CashKind,
     OutputRow,
@@ -239,11 +240,30 @@ def _convert_cash_txns(statement: Statement, out: dict[str, list[OutputRow]]) ->
             )
 
 
+def _convert_mtm(statement: Statement, out: dict[str, list[OutputRow]]) -> None:
+    """Each dated part of Cash Settling MTM a row of its own (plan D70).
+
+    Implements: AD-141
+    """
+    for entry in statement.mtm or ():
+        out.setdefault(entry.currency, []).append(
+            OutputRow(
+                date=entry.date,
+                amount=entry.amount,
+                description=entry.description,
+                reference="MTM",
+                source_section=MTM_SECTION,
+                source_id=entry.id,
+            )
+        )
+
+
 def convert(statement: Statement) -> dict[str, list[OutputRow]]:
     """Produce per-currency transaction rows from the statement's records.
 
-    Row order: trades, corporate actions, then the cash transactions by kind,
-    each in source order — matching the reference outputs in examples/.
+    Row order: trades, corporate actions, the cash transactions by kind, then
+    MTM where the statement itemises it, each in source order — matching the
+    reference outputs in examples/.
 
     Implements: AD-040
     """
@@ -251,4 +271,5 @@ def convert(statement: Statement) -> dict[str, list[OutputRow]]:
     _convert_trades(statement, out)
     _convert_corporate_actions(statement, out)
     _convert_cash_txns(statement, out)
+    _convert_mtm(statement, out)
     return out

@@ -1,17 +1,22 @@
-"""What a front end does with a ledger: fetch from IBKR into the store, export what
-Xero has not had yet, and the answers in between (plan 2026-11-21, step 5).
+"""What a front end does with a ledger: fetch from IBKR into the store, export from it,
+the balance at a day, and the answers in between (plans 2026-11-21 and 2026-12-01).
 
 Operations never ask. Every answer is a parameter and every question a typed
 result or error, so the CLI asks on the terminal and the GUI in a dialog, over
 the same calls. Each takes its ledger's lock for its whole run (D21), opens the
-ledger's databases, brings data.db up to the kept reports and closes both before
-it returns.
+ledger's database, brings it up to the kept reports and closes it before it
+returns.
+
+Fetching only fills the database; exporting only reads it (D70). An export
+covers a range of report dates, and the ledger remembers, per currency, only the
+last report date exported (D73).
 
 Implements: AD-120
 """
 
 from __future__ import annotations
 
+import calendar
 import contextlib
 import dataclasses
 import datetime as dt
@@ -19,12 +24,13 @@ import re
 import sys
 from collections.abc import Callable, Iterator, Mapping
 from dataclasses import dataclass, field
-from decimal import Decimal
+from decimal import ROUND_HALF_UP, Decimal
 from pathlib import Path
 
-from .database import Database, ExportFile, Line, Report, read_report
+from .database import Database, Line, Report, read_report
 from .flex_client import MAX_DAYS, FlexClient, FlexNotAvailable
 from .model import OutputRow, ReconciliationError, StatementError, fmt_number
+from .reconcile import MTM_DESCRIPTION, ROUNDING_DESCRIPTION
 from .store import Ledger, LedgerSettings, Store
 from .writer import write_files, write_report
 
@@ -35,6 +41,7 @@ EXPORTS_FOLDER = "IBKR to Xero"
 # Cash joins to a millionth, the reconciliation's tolerance: Flex writes a
 # currency holding nothing as +-0.000000002.
 _TOLERANCE = Decimal("0.000001")
+_CENT = Decimal("0.01")
 # The last day IBKR may have closed is found by asking (plan I3): from New
 # York's yesterday, a day back on each refusal, for at most a week.
 _STEP_BACK = 7
@@ -77,16 +84,6 @@ class DoesNotJoin(OperationError):
     """
 
 
-class PendingFiles(OperationError):
-    """Files of an earlier export still await an answer (D67)."""
-
-    def __init__(self, files: list[ExportFile]):
-        super().__init__(
-            f"{len(files)} exported file(s) still await an answer: imported into Xero or not."
-        )
-        self.files = files
-
-
 class CurrenciesUnanswered(OperationError):
     """A currency has no date already in Xero yet (D12)."""
 
@@ -98,7 +95,7 @@ class CurrenciesUnanswered(OperationError):
 
 
 class OutsideStoredRange(OperationError):
-    """A re-fetch reaches outside the stored data (D66)."""
+    """A re-fetch, an export or a balance reaches outside the stored data."""
 
 
 # --- Results --------------------------------------------------------------------------
@@ -128,24 +125,77 @@ class ExportedFile:
 
 @dataclass(frozen=True)
 class Exported:
-    """An export's files and report; no folder when nothing was due."""
+    """An export's files and report; no folder when nothing was reported in its range.
+
+    ranges: per currency, the report dates it covers. moved: the currencies whose last
+    exported date moved to its end. not_moved: those it left, the range starting after
+    the day following it. repeated: the currencies whose range was exported before.
+    """
 
     folder: Path | None
     files: list[ExportedFile]
     report_path: Path | None
     report: str
-    to_check: list[str] = field(default_factory=list)  # lines either side of a Xero date (D7)
+    ranges: dict[str, tuple[dt.date, dt.date]] = field(default_factory=dict)
+    to_check: list[str] = field(default_factory=list)  # lines either side of its ends
+    moved: list[str] = field(default_factory=list)
+    not_moved: list[str] = field(default_factory=list)
+    repeated: list[str] = field(default_factory=list)
+
+
+@dataclass(frozen=True)
+class ExportPeriod:
+    """A period of report dates at the account's granularity (D71, D72).
+
+    exported: it ends on or before every currency's last exported date, so exporting
+    it again repeats what went before.
+    """
+
+    start: dt.date
+    end: dt.date
+    exported: bool
+
+    @property
+    def label(self) -> str:
+        if self.end - self.start == dt.timedelta(days=6) and self.start.weekday() == 0:
+            return f"week of {self.start} to {self.end}"
+        return f"{calendar.month_name[self.start.month]} {self.start.year}"
+
+
+@dataclass(frozen=True)
+class Balance:
+    """Per currency, IBKR's cash at the end of a day, and the lines whose own date and
+    report date fall either side of it (D73)."""
+
+    day: dt.date
+    cash: dict[str, Decimal]
+    either_side: dict[str, list[Line]]
+
+
+@dataclass(frozen=True)
+class XeroCheck:
+    """A balance the user gave for Xero, against IBKR's cash on that date (D73)."""
+
+    currency: str
+    day: dt.date
+    xero: Decimal
+    ibkr: Decimal | None  # None: the stored data does not reach that day
+    either_side: list[Line]
+
+    @property
+    def matches(self) -> bool:
+        return self.ibkr is not None and _round2(self.ibkr) == _round2(self.xero)
 
 
 @dataclass(frozen=True)
 class Change:
-    """A line a re-fetch adds, removes or changes; `exported` says whether it went to Xero."""
+    """A line a re-fetch adds, removes or changes; `exported` says whether it was exported."""
 
     kind: str  # "added", "removed", "changed"
     currency: str
     old: Line | None
     new: Line | None
-    exported: str | None  # "confirmed", "pending" or None
+    exported: str | None  # "exported", or None
 
 
 @dataclass(frozen=True)
@@ -178,9 +228,10 @@ class Status:
     last: dt.date | None
     periods: int
     last_generated: dt.datetime | None
-    xero_dates: dict[str, dt.date | None]
+    exported_through: dict[str, dt.date | None]
     to_ask: list[str]
-    pending: list[ExportFile]
+    granularity: str
+    next_period: tuple[dt.date, dt.date] | None  # the next not yet available, if any
 
 
 # --- The operations -------------------------------------------------------------------
@@ -278,18 +329,34 @@ class Operations:
         self._sync_index(settings)
         return result
 
-    def set_xero_dates(self, dates: Mapping[str, dt.date | None]) -> None:
-        """Per currency, the last date already in Xero; None: nothing is (D12).
+    def set_xero_dates(
+        self,
+        dates: Mapping[str, dt.date | None],
+        balances: Mapping[str, Decimal] | None = None,
+    ) -> None:
+        """Per currency, the last date already in Xero (None: nothing is), and Xero's
+        balance on it where the user gives one (D12, D73). The dates are where exporting
+        starts from: the last exported dates.
 
         Implements: AD-123
         """
-        for currency in dates:
+        balances = dict(balances or {})
+        for currency in [*dates, *balances]:
             if not re.fullmatch(r"[A-Z]{3}", currency):
                 raise ValueError(f"not a currency code: {currency!r}")
+        for currency in balances:
+            if dates.get(currency) is None:
+                raise ValueError(f"a balance for {currency} needs its date in Xero")
         with self.ledger.locked():
             settings = self.ledger.settings()
-            merged = {**settings.currencies, **dates}
-            self.ledger.save_settings(dataclasses.replace(settings, currencies=merged))
+            self.ledger.save_settings(dataclasses.replace(
+                settings,
+                exported_through={**settings.exported_through, **dates},
+                xero_balances={
+                    **{c: b for c, b in settings.xero_balances.items() if c not in dates},
+                    **balances,
+                },
+            ))
 
     def fetch_back(self) -> Fetched:
         """Fetch backwards, 365 days at a time, to the day after the earliest Xero date (D12).
@@ -301,7 +368,7 @@ class Operations:
             periods = db.periods()
             if not periods:
                 raise NothingStored("Nothing has been fetched for this account yet.")
-            dates = [d for d in settings.currencies.values() if d is not None]
+            dates = [d for d in settings.exported_through.values() if d is not None]
             if dates:
                 target = min(dates) + _DAY
                 client = None
@@ -321,103 +388,150 @@ class Operations:
             result = Fetched(added, periods[-1].end, self._to_ask(db, settings))
         return result
 
-    # --- Exporting ----------------------------------------------------------------
+    def check_xero_balances(self) -> list[XeroCheck]:
+        """Xero's balances the user gave, against IBKR's cash on their dates (D73): shown,
+        never refused.
 
-    def export(
-        self, to: dt.date | None = None, folder: Path | None = None, skip_zero: bool = False
-    ) -> Exported:
-        """Everything not yet imported into Xero, up to `to` (D10, D67, D68).
-
-        Implements: AD-124, AD-130
+        Implements: AD-123
         """
         with self._open() as (db, settings):
-            periods = db.periods()
-            if not periods:
-                raise NothingStored("Nothing has been fetched for this account yet.")
-            pending = db.pending_files()
-            if pending:
-                raise PendingFiles(pending)
-            to_ask = self._to_ask(db, settings)
-            if to_ask:
-                raise CurrenciesUnanswered(to_ask)
-            stored_end = periods[-1].end
-            to = to or stored_end
-            if to > stored_end:
-                raise OperationError(
-                    f"The stored data ends on {stored_end}: fetch first, or export up to then."
-                )
-            through = {c: d for c, d in settings.currencies.items() if d is not None}
-            lines = db.unexported_lines(to, through)
-            if not lines:
-                return Exported(None, [], None, "Nothing to export: Xero has everything up to "
-                                f"{to}.\n")
-            to_check = _straddling(db, lines, through) if not db.has_exports() else []
-            when = self._local_now()
-            target = folder or _new_folder(
-                self.exports_root / _safe(self.name), f"{when:%Y-%m-%d} up to {to}"
-            )
-            heading = [
-                f"IBKR to Xero export: {self.name} ({', '.join(settings.accounts) or '?'})",
-                f"made {when:%Y-%m-%d %H:%M}: everything not yet imported into Xero, up to {to}",
-            ]
-            footer = ["Each file is pending until it is confirmed as imported into Xero."]
-            exported = self._write(db, target, lines, skip_zero, heading, footer, to_check)
-            files = {
-                file.currency: (file.path.name, [line.key for line in lines[file.currency]])
-                for file in exported.files
-            }
-            try:
-                db.record_export(to, str(target), files, created_at=when.replace(tzinfo=None))
-            except BaseException:
-                _remove_written(exported)
-                raise
-            return exported
+            first, last = db.stored_range()
+            checks = []
+            for currency, xero in sorted(settings.xero_balances.items()):
+                day = settings.exported_through.get(currency)
+                if day is None:
+                    continue
+                if first is None or not first - _DAY <= day <= last:
+                    checks.append(XeroCheck(currency, day, xero, None, []))
+                    continue
+                ibkr = db.cash_on(day).get(currency, Decimal(0))
+                checks.append(XeroCheck(currency, day, xero, ibkr,
+                                        db.either_side(day).get(currency, [])))
+            return checks
 
-    def pending(self) -> list[ExportFile]:
-        """Implements: AD-125"""
-        with self._open() as (db, _):
-            return db.pending_files()
+    # --- Exporting ----------------------------------------------------------------
 
-    def resolve(self, answers: Mapping[int, bool]) -> None:
-        """Per pending file: imported into Xero (confirmed) or not (discarded) (D67).
+    def export_periods(self) -> list[ExportPeriod]:
+        """The periods available at the account's granularity, newest first (D71, D72).
 
         Implements: AD-125
         """
-        with self._open() as (db, _):
-            for file_id, imported in answers.items():
-                if imported:
-                    db.confirm(file_id)
-                else:
-                    db.discard(file_id)
-
-    def reexport(
-        self, start: dt.date, end: dt.date, folder: Path | None = None, skip_zero: bool = False
-    ) -> Exported:
-        """Every line dated from `start` to `end`, whatever was exported; not recorded (D10).
-
-        Implements: AD-126
-        """
-        if end < start:
-            raise ValueError(f"the range ends before it starts: {start} to {end}")
         with self._open() as (db, settings):
-            if not db.periods():
+            return self._periods(db, settings)
+
+    def export(
+        self,
+        start: dt.date | None = None,
+        end: dt.date | None = None,
+        folder: Path | None = None,
+        skip_zero: bool = False,
+    ) -> Exported:
+        """The lines reported from `start` to `end`, per currency, written; the last
+        exported dates moved on (D73, D74).
+
+        `start` defaults, per currency, to the day after its last exported date, `end` to
+        the end of the newest period available. A range ending on or before a currency's
+        last exported date repeats an export: the front ends ask before (AD-126).
+
+        Implements: AD-124, AD-126, AD-130
+        """
+        with self._open() as (db, settings):
+            first, last = db.stored_range()
+            if first is None:
                 raise NothingStored("Nothing has been fetched for this account yet.")
-            lines = db.lines_dated(start, end)
+            to_ask = self._to_ask(db, settings)
+            if to_ask:
+                raise CurrenciesUnanswered(to_ask)
+            if start is not None and end is not None and end < start:
+                raise ValueError(f"the range ends before it starts: {start} to {end}")
+            if start is not None and start < first:
+                raise OutsideStoredRange(
+                    f"The stored data starts on {first}: an export cannot start before it."
+                )
+            if end is not None and end > last:
+                raise OutsideStoredRange(
+                    f"The stored data ends on {last}: fetch first, or export up to then."
+                )
+            if end is None:
+                end = self._default_end(db, settings)
+                if end is None:
+                    nxt = self._next_period(db, settings)
+                    when = f" once IBKR closes {nxt[1]}" if nxt else ""
+                    return Exported(None, [], None, "Nothing to export yet: the next period "
+                                    f"becomes available{when}.\n")
+            marks = self._marks(settings, first)
+            ranges = {
+                currency: ((start or mark + _DAY), end)
+                for currency, mark in marks.items()
+            }
+            ranges = {c: r for c, r in ranges.items() if r[0] <= r[1]}
+            short = sorted(c for c, r in ranges.items() if r[0] < first)
+            if short:
+                raise OutsideStoredRange(
+                    f"The stored data starts on {first}, after the last date exported for "
+                    f"{', '.join(short)}: fetch back to it first."
+                )
+            lines = db.lines_reported(ranges)
             if not lines:
-                return Exported(None, [], None, f"No transactions are dated {start} to {end}.\n")
+                return Exported(None, [], None, "Nothing to export: nothing was reported "
+                                f"from {_first_day(ranges, start, end)} to {end}.\n", ranges)
+            ranges = {c: ranges[c] for c in lines}
+            moved = [c for c in lines if ranges[c][0] <= marks[c] + _DAY and end > marks[c]]
+            not_moved = [c for c in lines if ranges[c][0] > marks[c] + _DAY]
+            repeated = [c for c in lines if ranges[c][0] <= marks[c]]
+            to_check = _either_side(db, ranges)
             when = self._local_now()
+            begin = min(r[0] for r in ranges.values())
             target = folder or _new_folder(
-                self.exports_root / _safe(self.name), f"{when:%Y-%m-%d} re-export {start} to {end}"
+                self.exports_root / _safe(self.name), f"{when:%Y-%m-%d} {begin} to {end}"
             )
             heading = [
-                f"IBKR to Xero re-export: {self.name} ({', '.join(settings.accounts) or '?'})",
-                f"made {when:%Y-%m-%d %H:%M}: every transaction dated {start} to {end}",
+                f"IBKR to Xero export: {self.name} ({', '.join(settings.accounts) or '?'})",
+                f"made {when:%Y-%m-%d %H:%M}: every transaction reported from {begin} to {end}",
             ]
-            footer = [
-                "A re-export is not recorded: these files change nothing in what is counted "
-                "as imported."
-            ]
-            return self._write(db, target, lines, skip_zero, heading, footer, [])
+            footer = []
+            if repeated:
+                footer.append(f"This repeats an export for {', '.join(repeated)}: importing it "
+                              "again would put its lines into Xero twice.")
+            if not_moved:
+                footer.append(f"The last exported date stays where it was for "
+                              f"{', '.join(not_moved)}: this range starts after the day "
+                              "following it.")
+            exported = self._write(db, target, lines, ranges, skip_zero, heading, footer, to_check)
+            if moved:
+                try:
+                    with self.ledger.locked():
+                        current = self.ledger.settings()
+                        self.ledger.save_settings(dataclasses.replace(
+                            current,
+                            exported_through={**current.exported_through,
+                                              **{c: end for c in moved}},
+                        ))
+                except BaseException:
+                    _remove_written(exported)
+                    raise
+            return dataclasses.replace(exported, ranges=ranges, moved=moved,
+                                       not_moved=not_moved, repeated=repeated)
+
+    # --- The balance at a day ------------------------------------------------------
+
+    def balance(self, day: dt.date | None = None) -> Balance:
+        """Per currency, IBKR's cash at the end of `day`, by default the end of the stored
+        data, and the lines either side of it (D73).
+
+        Implements: AD-144
+        """
+        with self._open() as (db, _):
+            first, last = db.stored_range()
+            if first is None:
+                raise NothingStored("Nothing has been fetched for this account yet.")
+            day = day or last
+            if not first - _DAY <= day <= last:
+                raise OutsideStoredRange(
+                    f"The stored data runs from {first} to {last}: a balance is known from "
+                    f"the end of {first - _DAY} to the end of {last}."
+                )
+            return Balance(day, db.cash_on(day), db.either_side(day))
 
     # --- Re-fetching --------------------------------------------------------------
 
@@ -442,12 +556,13 @@ class Operations:
             client = self._client(settings)
             reports: list[tuple[bytes, Report]] = []
             changes: list[PeriodChanges] = []
+            marks = self._marks(settings, periods[0].start)
             for period in touched:
                 data, report = self._request(client, settings, period.start, period.end,
                                              step_back=False)
                 self._check_account(report, settings)
                 reports.append((data, report))
-                changes.append(_compare(db, period.id, report))
+                changes.append(_compare(db, period.id, report, marks))
             breaks = _breaks(db, periods, [r for _, r in reports])
             return Refetched(changes, breaks, reports)
 
@@ -479,9 +594,10 @@ class Operations:
                 last=periods[-1].end if periods else None,
                 periods=len(periods),
                 last_generated=max((p.generated_at for p in periods), default=None),
-                xero_dates=dict(settings.currencies),
+                exported_through=dict(settings.exported_through),
                 to_ask=self._to_ask(db, settings),
-                pending=db.pending_files(),
+                granularity=settings.granularity,
+                next_period=self._next_period(db, settings) if periods else None,
             )
 
     def last_closed(self) -> dt.date:
@@ -495,14 +611,13 @@ class Operations:
 
     @contextlib.contextmanager
     def _open(self) -> Iterator[tuple[Database, LedgerSettings]]:
-        """The ledger locked, its databases open and current (D21, D6).
+        """The ledger locked, its database open and current (D21, D6).
 
         Implements: AD-132, AD-133
         """
         with self.ledger.locked():
             settings = self.ledger.settings()
-            with Database.open(self.ledger.data_db, self.ledger.exports_db,
-                               self.ledger.database_key) as db:
+            with Database.open(self.ledger.data_db, self.ledger.database_key) as db:
                 db.ensure_current(self.ledger.originals(), self.ledger.read_original,
                                   settings.gst_rate)
                 yield db, settings
@@ -589,7 +704,53 @@ class Operations:
             raise
 
     def _to_ask(self, db: Database, settings: LedgerSettings) -> list[str]:
-        return [c for c in db.currencies() if c not in settings.currencies]
+        return [c for c in db.currencies() if c not in settings.exported_through]
+
+    def _marks(self, settings: LedgerSettings, first: dt.date) -> dict[str, dt.date]:
+        """Per currency, the last report date exported; "nothing in Xero yet" counts as the
+        day before the stored data starts."""
+        return {
+            currency: mark if mark is not None else first - _DAY
+            for currency, mark in settings.exported_through.items()
+        }
+
+    def _periods(self, db: Database, settings: LedgerSettings) -> list[ExportPeriod]:
+        """Implements: AD-125"""
+        if settings.granularity == "flexible":
+            return []
+        first, last = db.stored_range()
+        if first is None:
+            return []
+        marks = self._marks(settings, first)
+        out = []
+        start = _period_start(first, settings.granularity)
+        if start < first:
+            start = _period_end(start, settings.granularity) + _DAY
+        while (end := _period_end(start, settings.granularity)) <= last:
+            exported = bool(marks) and all(mark >= end for mark in marks.values())
+            out.append(ExportPeriod(start, end, exported))
+            start = end + _DAY
+        return out[::-1]
+
+    def _default_end(self, db: Database, settings: LedgerSettings) -> dt.date | None:
+        """The end of the newest period available, or under flexible the stored data's end;
+        None when no period ends after every last exported date."""
+        first, last = db.stored_range()
+        if settings.granularity == "flexible":
+            return last
+        periods = self._periods(db, settings)
+        marks = self._marks(settings, first)
+        if not periods or (marks and all(m >= periods[0].end for m in marks.values())):
+            return None
+        return periods[0].end
+
+    def _next_period(self, db: Database, settings: LedgerSettings) -> tuple[dt.date, dt.date] | None:
+        """The period after the newest available: when it becomes available."""
+        if settings.granularity == "flexible":
+            return None
+        _, last = db.stored_range()
+        start = _period_start(last + _DAY, settings.granularity)  # holds `last` too, unless it ends a period
+        return start, _period_end(start, settings.granularity)
 
     def _sync_index(self, settings: LedgerSettings) -> None:
         """The index lists the IB accounts the first fetch found (D20); after the ledger's
@@ -602,30 +763,35 @@ class Operations:
         return self._now().astimezone().replace(microsecond=0)
 
     def _write(
-        self, db: Database, target: Path, lines: dict[str, list[Line]], skip_zero: bool,
+        self, db: Database, target: Path, lines: dict[str, list[Line]],
+        ranges: Mapping[str, tuple[dt.date, dt.date]], skip_zero: bool,
         heading: list[str], footer: list[str], to_check: list[str],
     ) -> Exported:
-        """The CSVs, named for the account (D68), and the report.
+        """The CSVs, named for the account (D68): MTM summed (D74), rounded against IBKR's
+        cash (D73); and the report.
 
-        Implements: AD-130, AD-138
+        Implements: AD-130, AD-138, AD-143
         """
         name = _safe(self.name)
         files: dict[str, list[OutputRow]] = {}
         currencies: dict[str, str] = {}
         summaries: dict[str, str] = {}
         for currency, currency_lines in lines.items():
-            rows = [_row(line) for line in currency_lines if not (skip_zero and line.amount == 0)]
-            if not rows:
+            start, end = ranges[currency]
+            rows = _export_rows(db, currency, currency_lines, start, end)
+            kept = [row for row in rows if not (skip_zero and row.amount == 0)]
+            if not kept:
                 continue
             filename = f"{name} {currency}.csv"
-            files[filename] = rows
+            files[filename] = kept
             currencies[filename] = currency
-            total = sum((row.amount for row in rows), Decimal(0))
+            total = sum((row.amount for row in kept), Decimal(0))
             summaries[filename] = (
-                f"{len(rows)} transactions, {rows[0].date} to {max(r.date for r in rows)}, "
+                f"{len(kept)} transactions reported {start} to {end}, dated "
+                f"{min(r.date for r in kept)} to {max(r.date for r in kept)}, "
                 f"total {fmt_number(total)}"
-                + (f" ({len(currency_lines) - len(rows)} zero-amount skipped)"
-                   if len(rows) < len(currency_lines) else "")
+                + (f" ({len(rows) - len(kept)} zero-amount skipped)"
+                   if len(kept) < len(rows) else "")
             )
         report = list(heading)
         for filename in files:
@@ -635,7 +801,8 @@ class Operations:
             report.append("notes from the periods these come from:")
             report += [f"  {n.currency}, {n.period_start} to {n.period_end}: {n.text}" for n in notes]
         if to_check:
-            report.append("check against Xero:")
+            report.append("dated and reported either side of the range's ends — what Xero's "
+                          "balance, by date, may differ by:")
             report += [f"  {item}" for item in to_check]
         report += footer
         text = "\n".join(report) + "\n"
@@ -645,7 +812,7 @@ class Operations:
             ExportedFile(currencies[path.name], path, len(files[path.name]), summaries[path.name])
             for path in paths
         ]
-        return Exported(target, exported, report_path, text, to_check)
+        return Exported(target, exported, report_path, text, dict(ranges), to_check)
 
 
 # --- Helpers --------------------------------------------------------------------------
@@ -713,9 +880,71 @@ def _remove_written(exported: Exported) -> None:
             exported.folder.rmdir()  # only if it is empty: one the export made
 
 
+def _round2(value: Decimal) -> Decimal:
+    return value.quantize(_CENT, rounding=ROUND_HALF_UP)
+
+
+def _export_rows(
+    db: Database, currency: str, lines: list[Line], start: dt.date, end: dt.date
+) -> list[OutputRow]:
+    """One currency's rows: each line rounded, MTM summed into one dated `end` (D74), and
+    ROUNDING, so that the rows add up to IBKR's cash at `end` less its cash before `start`,
+    each rounded to the cent (D73).
+
+    Implements: AD-124, AD-143
+    """
+    rows = [_row(line) for line in lines if line.reference != "MTM"]
+    mtm = sum((line.amount for line in lines if line.reference == "MTM"), Decimal(0))
+    if any(line.reference == "MTM" for line in lines):
+        rows.append(OutputRow(date=end, amount=mtm, description=MTM_DESCRIPTION, reference="MTM"))
+    rows = [dataclasses.replace(row, amount=_round2(row.amount)) for row in rows]
+    before = db.cash_on(start - _DAY).get(currency, Decimal(0))
+    after = db.cash_on(end).get(currency, Decimal(0))
+    residual = _round2(after) - _round2(before) - sum((r.amount for r in rows), Decimal(0))
+    if abs(residual) > Decimal("0.005") * (len(rows) + 2):
+        raise OperationError(
+            f"{currency}: the rounded rows reported {start} to {end} are {residual} away from "
+            "IBKR's cash; nothing was written"
+        )
+    if residual:
+        rows.append(OutputRow(date=end, amount=residual, description=ROUNDING_DESCRIPTION,
+                              reference="ROUNDING"))
+    return rows
+
+
 def _row(line: Line) -> OutputRow:
     return OutputRow(date=line.date, amount=line.amount, description=line.description,
                      reference=line.reference)
+
+
+def _either_side(db: Database, ranges: Mapping[str, tuple[dt.date, dt.date]]) -> list[str]:
+    """Lines dated and reported either side of each range's ends (D73)."""
+    found = []
+    for currency, (start, end) in sorted(ranges.items()):
+        for boundary in (start - _DAY, end):
+            for line in db.either_side(boundary).get(currency, []):
+                side = ("reported after" if line.date <= boundary else "dated after")
+                found.append(f"{currency} {line.date} {fmt_number(line.amount)} "
+                             f"{line.description}: reported {line.report_date}, {side} "
+                             f"{boundary}")
+    return found
+
+
+def _first_day(ranges: Mapping[str, tuple[dt.date, dt.date]], start: dt.date | None,
+               end: dt.date) -> dt.date:
+    return start or min((r[0] for r in ranges.values()), default=end)
+
+
+def _period_start(day: dt.date, granularity: str) -> dt.date:
+    if granularity == "weekly":
+        return day - dt.timedelta(days=day.weekday())
+    return day.replace(day=1)
+
+
+def _period_end(start: dt.date, granularity: str) -> dt.date:
+    if granularity == "weekly":
+        return start + dt.timedelta(days=6)
+    return start.replace(day=calendar.monthrange(start.year, start.month)[1])
 
 
 def _span(report: Report) -> tuple[dt.date, dt.date]:
@@ -771,10 +1000,15 @@ def _breaks(db: Database, periods: list, reports: list[Report]) -> list[str]:
     return breaks
 
 
-def _compare(db: Database, period_id: int, report: Report) -> PeriodChanges:
+def _compare(db: Database, period_id: int, report: Report,
+             marks: Mapping[str, dt.date]) -> PeriodChanges:
+    """Implements: AD-127"""
     old = {line.key: line for line in db.period_lines(period_id)}
     new = {line.key: line for line, _, _ in report.lines}
-    status = db.export_status(old)
+
+    def exported(line: Line) -> str | None:
+        mark = marks.get(line.currency)
+        return "exported" if mark is not None and line.report_date <= mark else None
 
     def same(a: Line, b: Line) -> bool:
         return (a.date, a.amount, a.description, a.reference) == (b.date, b.amount, b.description,
@@ -784,9 +1018,9 @@ def _compare(db: Database, period_id: int, report: Report) -> PeriodChanges:
                for key, line in new.items() if key not in old]
     for key, line in old.items():
         if key not in new:
-            changes.append(Change("removed", line.currency, line, None, status.get(key)))
+            changes.append(Change("removed", line.currency, line, None, exported(line)))
         elif not same(line, new[key]):
-            changes.append(Change("changed", line.currency, line, new[key], status.get(key)))
+            changes.append(Change("changed", line.currency, line, new[key], exported(line)))
     cash = []
     for which in (STARTING, ENDING):
         problems = _join_problems(db.cash(period_id, which), report.cash(which))
@@ -794,29 +1028,3 @@ def _compare(db: Database, period_id: int, report: Report) -> PeriodChanges:
                  for p in problems]
     start, end = _span(report)
     return PeriodChanges(start, end, changes, cash)
-
-
-def _straddling(db: Database, lines: dict[str, list[Line]], through: Mapping[str, dt.date]) -> list[str]:
-    """The first export's lines dated one side of a currency's Xero date and reported on the
-    other: included though maybe in Xero already, or left out though maybe not (D7).
-
-    Implements: AD-124
-    """
-    found = []
-    for currency, currency_lines in lines.items():
-        mark = through.get(currency)
-        if mark is None:
-            continue
-        for line in currency_lines:
-            if line.date <= mark < line.report_date:
-                found.append(f"{currency} {line.date} {fmt_number(line.amount)} {line.description}: "
-                             f"dated by {mark} but reported {line.report_date}, so included "
-                             "here; check Xero does not have it already")
-    far = dt.date(9999, 12, 31)
-    for currency, mark in through.items():
-        for line in db.lines_dated(mark + _DAY, far).get(currency, []):
-            if line.report_date <= mark:
-                found.append(f"{currency} {line.date} {fmt_number(line.amount)} {line.description}: "
-                             f"reported {line.report_date}, by {mark}, so left out as already "
-                             "in Xero; check Xero has it")
-    return found

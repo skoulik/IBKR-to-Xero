@@ -30,6 +30,7 @@ from .model import (
     CashKind,
     CashTxn,
     CorporateAction,
+    MtmEntry,
     Statement,
     StatementError,
     TaxItem,
@@ -109,7 +110,8 @@ class SectionSpec:
     Client Portal's query editor. rows/level: the row element read and the
     levelOfDetail it must have (None: any); option: what to tick for that
     level. fields: attributes every row read must carry (on the section
-    element itself when rows is None).
+    element itself when rows is None). store_only: needed by a report kept in
+    the store, which reads it; a one-shot conversion does without it.
 
     Implements: AD-034 (with SECTIONS and _section_rows)
     """
@@ -120,6 +122,7 @@ class SectionSpec:
     level: str | None
     option: str
     fields: tuple[str, ...]
+    store_only: bool = False
 
 
 SECTIONS = (
@@ -145,6 +148,12 @@ SECTIONS = (
     SectionSpec("SalesTaxes", "GST Details", "SalesTax", None, "",
                 ("currency", "date", "taxType", "salesTax", "taxableTransactionID",
                  "transactionID")),
+    SectionSpec("StmtFunds", "Statement of Funds", "StatementOfFundsLine", "Currency",
+                "the currency breakout",
+                ("currency", "date", "reportDate", "assetCategory", "activityCode",
+                 "activityDescription", "amount", "conid", "description", "tradeID",
+                 "tradeCommission", "tradeTax"),
+                store_only=True),
 )
 
 _DATE = re.compile(r"^(\d{8})$")
@@ -166,7 +175,7 @@ def is_flex_report(path: str | Path) -> bool:
 
 
 def parse_flex(path: str | Path) -> Statement:
-    """Read a Flex report file into the typed Statement model."""
+    """Read a Flex report file into the typed Statement model, for a one-shot conversion."""
     try:
         root = ET.parse(path).getroot()
     except ET.ParseError as exc:
@@ -176,9 +185,9 @@ def parse_flex(path: str | Path) -> Statement:
 
 # Raised whenever what a report maps to changes - here, in convert.py or in
 # reconcile.py: a store's database built with another version is rebuilt from
-# the reports it keeps (plan D6).
+# the reports it keeps (plan D6). 2: MTM dated from the Statement of Funds (D70).
 # Implements: AD-118
-PARSER_VERSION = 1
+PARSER_VERSION = 2
 
 
 @dataclass(frozen=True)
@@ -190,7 +199,8 @@ class FlexReport:
 
 
 def read_flex(data: bytes) -> FlexReport:
-    """Read a Flex report from its bytes, as fetched and kept.
+    """Read a Flex report from its bytes, as fetched and kept in the store, which
+    needs every section, the Statement of Funds included.
 
     Implements: AD-117
     """
@@ -198,7 +208,7 @@ def read_flex(data: bytes) -> FlexReport:
         root = ET.fromstring(data)
     except ET.ParseError as exc:
         raise StatementError(f"not a readable Flex report: {exc}") from exc
-    statement = to_statement(root)
+    statement = to_statement(root, store=True)
     generated = _statement_element(root).get("whenGenerated") or ""
     match = _DATETIME.match(generated)
     if not match or not match.group(2):
@@ -487,13 +497,69 @@ def _tax_items(stamp_duty_rows: list[ET.Element], gst_rows: list[ET.Element]) ->
     return items
 
 
-def to_statement(root: ET.Element) -> Statement:
-    """Validate a parsed Flex report against SECTIONS and map it onto the model."""
+def _mtm(rows: list[ET.Element]) -> list[MtmEntry]:
+    """Cash Settling MTM, dated: each futures row of the Statement of Funds (plan D70).
+
+    A `Position MTM` row with activity code ADJ is one contract's variation on
+    one day. A futures trade's own row carries the trade-day part, its amount
+    less the commission and tax charged with it. Rows of other asset classes
+    repeat what other sections hold, and are not read.
+
+    Implements: AD-140
+    """
+    entries: list[MtmEntry] = []
+    seen: set[str] = set()
+    for index, row in enumerate(rows):
+        if row.get("assetCategory") != "FUT":
+            continue
+        where = _where(row, index)
+        code = row.get("activityCode")
+        description = row.get("activityDescription", "").strip()
+        date = _datetime(row, "date", where).date()
+        if code == "ADJ" and description.endswith("Position MTM"):
+            ident = f"{row.get('conid')}:{date.isoformat()}"
+            amount = _money(row, "amount", where)
+        elif row.get("tradeID"):
+            ident = f"T{row.get('tradeID')}"
+            amount = (_money(row, "amount", where) - _money(row, "tradeCommission", where)
+                      - _money(row, "tradeTax", where))
+        else:
+            raise StatementError(
+                f"{where}: a futures row of the Statement of Funds that is neither a day's "
+                f"Position MTM nor a trade (activity code {code!r}, {description!r})"
+            )
+        if ident in seen:
+            raise StatementError(f"{where}: a second Statement of Funds row for MTM {ident}")
+        seen.add(ident)
+        entries.append(
+            MtmEntry(
+                id=ident,
+                where=where,
+                report_date=_optional_date(row, "reportDate", where),
+                date=date,
+                currency=row.get("currency"),
+                contract=row.get("description", "").strip(),
+                description=description,
+                amount=amount,
+            )
+        )
+    return entries
+
+
+def to_statement(root: ET.Element, *, store: bool = False) -> Statement:
+    """Validate a parsed Flex report against SECTIONS and map it onto the model.
+
+    With store, the sections only the store needs are required and read too.
+    """
     statement = _statement_element(root)
     for field in ("accountId", "fromDate", "toDate"):
         if not statement.get(field):
             raise StatementError(f"the Flex report's statement has no {field}")
-    rows = {spec.tag: _section_rows(statement, spec) for spec in SECTIONS}
+    rows = {
+        spec.tag: _section_rows(statement, spec)
+        for spec in SECTIONS
+        if store or not spec.store_only
+    }
     (account_info,) = rows["AccountInformation"]
     where = "Flex statement"
     return Statement(
@@ -506,4 +572,5 @@ def to_statement(root: ET.Element) -> Statement:
         cash_txns=_cash_txns(rows["CashTransactions"]) + _transfers(rows["Transfers"]),
         tax_items=_tax_items(rows["TransactionTaxes"], rows["SalesTaxes"]),
         cash_report=_cash_report(rows["CashReport"]),
+        mtm=_mtm(rows["StmtFunds"]) if store else None,
     )

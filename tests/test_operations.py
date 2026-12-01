@@ -10,14 +10,13 @@ from __future__ import annotations
 import csv
 import dataclasses
 import datetime as dt
-from decimal import Decimal
+from decimal import ROUND_HALF_UP, Decimal
 
 import pytest
 
 from ibkr_to_xero import operations as ops_module
 from ibkr_to_xero import parse_statement, vault
 from ibkr_to_xero.convert import convert
-from ibkr_to_xero.database import Database
 from ibkr_to_xero.flex_client import FlexNotAvailable
 from ibkr_to_xero.reconcile import reconcile
 from ibkr_to_xero.operations import (
@@ -28,7 +27,6 @@ from ibkr_to_xero.operations import (
     NotSetUp,
     Operations,
     OutsideStoredRange,
-    PendingFiles,
     WrongAccount,
 )
 from ibkr_to_xero.store import Store
@@ -231,41 +229,78 @@ def test_a_currency_found_going_back_is_asked_about(ops, fake):
     assert ops.fetch_back().to_ask == []
 
 
-# --- Exporting ---------------------------------------------------------------------------
+# --- Exporting (D70-D74) -----------------------------------------------------------------
 
 
-def test_an_export_writes_files_named_for_the_account_and_records_them(ops, tmp_path):
+def _flexible(ops):
+    ops.ledger.save_settings(dataclasses.replace(ops.ledger.settings(), granularity="flexible"))
+
+
+def _cents(value):
+    return value.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+
+
+def _total(path):
+    return sum((Decimal(row[1]) for row in _rows(path)), Decimal(0))
+
+
+def test_an_export_writes_files_named_for_the_account_and_moves_the_last_date(ops, tmp_path):
     ops.fetch()
+    _flexible(ops)
     ops.set_xero_dates({"USD": D(2026, 11, 13)})
     exported = ops.export()
     folder = tmp_path / "Documents" / "IBKR to Xero" / "My IBKR"
     assert exported.folder.parent == folder
-    assert exported.folder.name.endswith(" up to 2026-11-19")
+    assert exported.folder.name.endswith(" 2026-11-14 to 2026-11-19")
     (file,) = exported.files
     assert file.path.name == "My IBKR USD.csv"
     assert [row[0] for row in _rows(file.path)] == [
         "2026-11-16", "2026-11-17", "2026-11-18", "2026-11-19"]
     assert (exported.folder / "ibkr2xero_report.txt").read_text(encoding="utf-8") == exported.report
-    assert "My IBKR USD.csv: 4 transactions" in exported.report
-    (pending,) = ops.pending()
-    assert pending.filename == "My IBKR USD.csv"
+    assert "My IBKR USD.csv: 4 transactions reported 2026-11-14 to 2026-11-19" in exported.report
+    assert (exported.moved, exported.not_moved, exported.repeated) == (["USD"], [], [])
+    assert ops.ledger.settings().exported_through == {"USD": D(2026, 11, 19)}
+    again = ops.export()
+    assert again.files == [] and again.folder is None and "Nothing to export" in again.report
 
 
-def test_an_export_waits_for_an_answer_on_every_pending_file(ops):
+def test_an_export_repeated_gives_the_same_files_and_leaves_the_last_date(ops):
     ops.fetch()
+    _flexible(ops)
     ops.set_xero_dates({"USD": D(2026, 11, 13)})
     first = ops.export()
-    with pytest.raises(PendingFiles) as refused:
-        ops.export()
-    (pending,) = refused.value.files
-    ops.resolve({pending.id: False})  # not imported: its lines go out again
-    again = ops.export()
-    assert again.folder.name == first.folder.name + " 2"
-    assert _rows(again.files[0].path) == _rows(first.files[0].path)
-    with pytest.raises(Exception, match="discarded"):
-        ops.resolve({pending.id: True})
-    ops.resolve({ops.pending()[0].id: True})
-    assert ops.export().files == []
+    repeat = ops.export(D(2026, 11, 14), D(2026, 11, 19))
+    assert repeat.folder.name == first.folder.name + " 2"
+    assert _rows(repeat.files[0].path) == _rows(first.files[0].path)
+    assert repeat.repeated == ["USD"] and "repeats an export for USD" in repeat.report
+    assert ops.ledger.settings().exported_through == {"USD": D(2026, 11, 19)}
+
+
+def test_a_range_starting_after_the_next_day_leaves_the_last_date(ops):
+    ops.fetch()
+    _flexible(ops)
+    ops.set_xero_dates({"USD": D(2026, 11, 13)})
+    exported = ops.export(D(2026, 11, 17), D(2026, 11, 19))
+    assert exported.not_moved == ["USD"] and exported.moved == []
+    assert ops.ledger.settings().exported_through == {"USD": D(2026, 11, 13)}
+
+
+def test_a_backdated_line_lands_in_the_next_export_dated_as_it_is(ops, fake):
+    fake.events += [
+        Event("LATE", D(2026, 11, 2), Decimal("-3"), report_date=D(2026, 11, 17)),
+        Event("EARLY", D(2026, 11, 18), Decimal("-4"), report_date=D(2026, 11, 12)),
+    ]
+    ops.fetch()
+    _flexible(ops)
+    ops.set_xero_dates({"USD": D(2026, 11, 13)})
+    exported = ops.export()
+    rows = _rows(exported.files[0].path)
+    assert ["2026-11-02", "-3", "Interactive Brokers", "FEE LATE"] in [row[:4] for row in rows]
+    assert not [row for row in rows if row[3] == "FEE EARLY"]  # reported before: exported then
+    assert any("FEE LATE: reported 2026-11-17, reported after 2026-11-13" in item
+               for item in exported.to_check)
+    assert any("FEE EARLY: reported 2026-11-12, dated after 2026-11-13" in item
+               for item in exported.to_check)
 
 
 def test_an_export_needs_every_currency_answered(ops):
@@ -279,37 +314,122 @@ def test_an_export_before_any_fetch_is_refused(ops):
         ops.export()
 
 
+def test_an_export_starting_before_the_stored_data_is_refused(ops):
+    ops.fetch()
+    ops.set_xero_dates({"USD": D(2024, 6, 30)})  # not fetched back to it yet
+    with pytest.raises(OutsideStoredRange, match="fetch back"):
+        ops.export()
+    with pytest.raises(OutsideStoredRange, match="ends on 2026-11-19"):
+        ops.export(D(2026, 11, 1), D(2026, 11, 20))
+
+
 def test_zero_amount_lines_can_be_left_out(ops, fake):
     fake.events.append(Event("Z1", D(2026, 11, 18), Decimal(0)))
     ops.fetch()
+    _flexible(ops)
     ops.set_xero_dates({"USD": D(2026, 11, 13)})
     exported = ops.export(skip_zero=True)
     assert len(_rows(exported.files[0].path)) == 4
     assert "1 zero-amount skipped" in exported.files[0].summary
 
 
-def test_the_first_export_lists_lines_either_side_of_the_xero_date(ops, fake):
-    fake.events += [
-        Event("LATE", D(2026, 11, 2), Decimal("-3"), report_date=D(2026, 11, 17)),
-        Event("EARLY", D(2026, 11, 18), Decimal("-4"), report_date=D(2026, 11, 12)),
-    ]
-    ops.fetch()
-    ops.set_xero_dates({"USD": D(2026, 11, 13)})
+def test_monthly_exports_whole_months_newest_first(ops):
+    ops.fetch()  # 2025-11-20 to 2026-11-19, monthly by default
+    ops.set_xero_dates({"USD": D(2026, 9, 30)})
+    periods = ops.export_periods()
+    assert [(p.start, p.end, p.exported) for p in periods[:2]] == [
+        (D(2026, 10, 1), D(2026, 10, 31), False), (D(2026, 9, 1), D(2026, 9, 30), True)]
+    assert periods[-1].start == D(2025, 12, 1)  # whole months inside the stored data only
+    assert periods[0].label == "October 2026"
     exported = ops.export()
-    assert len(exported.to_check) == 2
-    assert "FEE LATE: dated by 2026-11-13 but reported 2026-11-17, so included" in exported.to_check[0]
-    assert "FEE EARLY: reported 2026-11-12, by 2026-11-13, so left out" in exported.to_check[1]
-    ops.resolve({ops.pending()[0].id: False})
-    assert ops.export().to_check == []  # the first export only
+    rows = _rows(exported.files[0].path)
+    assert (rows[0][0], rows[-1][0]) == ("2026-10-01", "2026-10-30")
+    assert ops.ledger.settings().exported_through == {"USD": D(2026, 10, 31)}
+    nothing = ops.export()
+    assert nothing.files == [] and "once IBKR closes 2026-11-30" in nothing.report
+    assert ops.status().next_period == (D(2026, 11, 1), D(2026, 11, 30))
 
 
-def test_a_re_export_writes_a_range_and_records_nothing(ops):
+def test_two_months_behind_go_together_or_one_at_a_time(ops):
     ops.fetch()
-    ops.set_xero_dates({"USD": None})
-    exported = ops.reexport(D(2026, 11, 2), D(2026, 11, 6))
-    assert exported.folder.name.endswith("re-export 2026-11-02 to 2026-11-06")
-    assert len(_rows(exported.files[0].path)) == 5
-    assert ops.pending() == []
+    ops.set_xero_dates({"USD": D(2026, 8, 31)})
+    september = ops.export(end=D(2026, 9, 30))  # the menu's older entry
+    assert {row[0][:7] for row in _rows(september.files[0].path)} == {"2026-09"}
+    october = ops.export()
+    assert {row[0][:7] for row in _rows(october.files[0].path)} == {"2026-10"}
+    ops.set_xero_dates({"USD": D(2026, 8, 31)})
+    both = ops.export()  # a click while two months behind
+    assert {row[0][:7] for row in _rows(both.files[0].path)} == {"2026-09", "2026-10"}
+
+
+def test_weekly_exports_monday_to_sunday(ops):
+    ops.fetch()
+    ops.ledger.save_settings(dataclasses.replace(ops.ledger.settings(), granularity="weekly"))
+    ops.set_xero_dates({"USD": D(2026, 11, 1)})
+    (newest, *_), = [ops.export_periods()]
+    assert (newest.start, newest.end, newest.label) == (
+        D(2026, 11, 9), D(2026, 11, 15), "week of 2026-11-09 to 2026-11-15")
+    rows = _rows(ops.export().files[0].path)
+    assert (rows[0][0], rows[-1][0]) == ("2026-11-02", "2026-11-13")
+    assert ops.status().next_period == (D(2026, 11, 16), D(2026, 11, 22))
+
+
+def test_flexible_has_no_periods(ops):
+    ops.fetch()
+    _flexible(ops)
+    assert ops.export_periods() == [] and ops.status().next_period is None
+
+
+def test_mtm_is_one_line_per_export_and_rounding_keeps_xero_at_ibkrs_cash(ops, fake):
+    for n, day in enumerate((D(2026, 11, 16), D(2026, 11, 17), D(2026, 11, 18))):
+        fake.events.append(Event(f"M{n}", day, Decimal("12.345"), kind="mtm"))
+        fake.events.append(Event(f"F{n}", day, Decimal("-1.005")))
+    ops.fetch()
+    _flexible(ops)
+    ops.set_xero_dates({"USD": D(2026, 11, 13)})
+    start = ops.balance(D(2026, 11, 13)).cash["USD"]
+    first = ops.export(end=D(2026, 11, 17))
+    second = ops.export()
+    for exported, (begin, end) in ((first, (D(2026, 11, 13), D(2026, 11, 17))),
+                                   (second, (D(2026, 11, 17), D(2026, 11, 19)))):
+        rows = _rows(exported.files[0].path)
+        (mtm,) = [row for row in rows if row[4] == "MTM"]
+        assert (mtm[0], mtm[3]) == (str(end), "Cash Settling MTM (futures)")
+        cash = ops.balance(end).cash["USD"] , ops.balance(begin).cash["USD"]
+        assert _total(exported.files[0].path) == _cents(cash[0]) - _cents(cash[1])
+    assert any(row[4] == "ROUNDING" for e in (first, second) for row in _rows(e.files[0].path))
+    end = ops.balance().cash["USD"]
+    both = _total(first.files[0].path) + _total(second.files[0].path)
+    assert both == _cents(end) - _cents(start)
+
+
+def test_the_balance_at_a_day(ops, fake):
+    fake.events.append(Event("LATE", D(2026, 11, 2), Decimal("-3"), report_date=D(2026, 11, 17)))
+    ops.fetch()
+    balance = ops.balance()
+    assert balance.day == THURSDAY
+    reported = [e for e in fake.events if e.reported <= THURSDAY]
+    assert balance.cash == {"USD": Decimal(1000) + sum(e.amount for e in reported)}
+    middle = ops.balance(D(2026, 11, 10))
+    (late,) = middle.either_side["USD"]
+    assert (late.key, late.report_date) == ("U0000000:C:LATE", D(2026, 11, 17))
+    for outside in (D(2025, 11, 18), D(2026, 11, 20)):
+        with pytest.raises(OutsideStoredRange):
+            ops.balance(outside)
+
+
+def test_xero_balances_given_are_checked_against_ibkr(ops):
+    ops.fetch()
+    cash = ops.balance(D(2026, 11, 13)).cash["USD"]
+    ops.set_xero_dates({"USD": D(2026, 11, 13)}, {"USD": _cents(cash)})
+    (check,) = ops.check_xero_balances()
+    assert check.matches and check.ibkr == cash
+    ops.set_xero_dates({"USD": D(2026, 11, 13)}, {"USD": _cents(cash) + 1})
+    assert not ops.check_xero_balances()[0].matches
+    ops.set_xero_dates({"USD": D(2026, 11, 13)})  # a date without a balance forgets it
+    assert ops.check_xero_balances() == []
+    with pytest.raises(ValueError, match="needs its date"):
+        ops.set_xero_dates({"USD": None}, {"USD": Decimal(1)})
 
 
 # --- Re-fetching (D66, D69) -------------------------------------------------------------
@@ -329,9 +449,9 @@ def _daily(ops, fake, clock, last):
 def test_a_re_fetch_repeats_the_stored_periods_and_says_what_changed(ops, fake, clock):
     ops.fetch()
     _daily(ops, fake, clock, D(2026, 11, 27))
+    _flexible(ops)
     ops.set_xero_dates({"USD": D(2026, 11, 13)})
-    exported = ops.export()
-    ops.resolve({ops.pending()[0].id: True})
+    ops.export()
     changed = next(e for e in fake.events if e.date == D(2026, 11, 24))
     changed.amount = Decimal("-2")
     fake.requests.clear()
@@ -341,15 +461,14 @@ def test_a_re_fetch_repeats_the_stored_periods_and_says_what_changed(ops, fake, 
     first = refetched.periods[0]
     (change,) = first.changes
     assert (change.kind, change.old.amount, change.new.amount, change.exported) == (
-        "changed", Decimal("-1.5"), Decimal("-2"), "confirmed")
+        "changed", Decimal("-1.5"), Decimal("-2"), "exported")
     (moved,) = first.cash
     assert moved.startswith("Ending Cash: USD was ")
     assert all(p.cash and not p.changes for p in refetched.periods[1:])  # later cash moves too
     assert refetched.breaks == []
     ops.keep(refetched)
-    assert exported  # the line stays exported: Xero is corrected by hand
-    lines = ops.reexport(D(2026, 11, 24), D(2026, 11, 24)).files[0].path
-    assert _rows(lines)[0][1] == "-2"
+    again = ops.export(D(2026, 11, 24), D(2026, 11, 24)).files[0].path
+    assert _rows(again)[0][1] == "-2"
 
 
 def test_a_re_fetch_that_leaves_a_break_cannot_be_kept(ops, fake, clock):
@@ -376,52 +495,90 @@ def test_a_re_fetch_takes_whole_periods_and_stays_inside_the_stored_data(ops, fa
 # --- The real reports ---------------------------------------------------------------------
 
 
-def _real_months():
+def _real(names):
     folder = EXAMPLES / "flex"
     found = {}
-    for month in ("20260501_20260531", "20260601_20260630"):
-        paths = sorted(folder.glob(f"flex_{month}_*.xml")) if folder.is_dir() else []
+    for name in names:
+        paths = sorted(folder.glob(f"flex_{name}_*.xml")) if folder.is_dir() else []
         if paths:
-            found[month] = paths[-1]
-    return found if len(found) == 2 else None
+            found[name] = paths[-1]
+    return found if len(found) == len(names) else None
+
+
+_MONTHS = ("20260501_20260531", "20260601_20260630")
+_YEAR_AND_JUNE = ("20250701_20260630", "20260601_20260630")
 
 
 class RealFlex:
-    """Serves the real month reports in examples/flex for their exact ranges."""
+    """Serves the real reports in examples/flex for their exact ranges."""
 
-    def __init__(self, months):
-        self.months = {
+    def __init__(self, reports):
+        self.reports = {
             (D(int(k[:4]), int(k[4:6]), int(k[6:8])), D(int(k[9:13]), int(k[13:15]), int(k[15:17]))): p
-            for k, p in months.items()
+            for k, p in reports.items()
         }
 
     def __call__(self, token):
         return self
 
     def fetch(self, query_id, start, end, *, progress=None, max_wait=None):
-        if (start, end) not in self.months:
+        if (start, end) not in self.reports:
             raise FlexNotAvailable("not available", 1003)
-        return self.months[(start, end)].read_bytes()
+        return self.reports[(start, end)].read_bytes()
 
 
-@pytest.mark.skipif(not _real_months(), reason="no real month reports in examples/flex (gitignored)")
-def test_catching_up_across_real_months_gives_the_converters_lines(store, tmp_path):
-    months = _real_months()
+def _real_ops(store, tmp_path, reports, when):
     ledger = store.add_ledger("Real")
     ledger.save_settings(dataclasses.replace(ledger.settings(), flex_token="T", flex_query_id="Q"))
-    clock = Clock(dt.datetime(2026, 6, 1, 12, tzinfo=dt.timezone.utc))
-    ops = Operations(store, ledger, client_factory=RealFlex(months), now=clock,
-                     exports_root=tmp_path / "exports")
+    clock = Clock(when)
+    return Operations(store, ledger, client_factory=RealFlex(reports), now=clock,
+                      exports_root=tmp_path / "exports"), clock
+
+
+def _one_shot(path):
+    statement = parse_statement(path)
+    return {r.currency: r for r in reconcile(statement, convert(statement))}
+
+
+@pytest.mark.skipif(not _real(_MONTHS), reason="no real month reports in examples/flex (gitignored)")
+def test_catching_up_across_real_months_gives_the_converters_lines(store, tmp_path):
+    months = _real(_MONTHS)
+    ops, clock = _real_ops(store, tmp_path, months, dt.datetime(2026, 6, 1, 12, tzinfo=dt.timezone.utc))
     assert ops.fetch(start=D(2026, 5, 1)).added == [(D(2026, 5, 1), D(2026, 5, 31))]
     clock.when = dt.datetime(2026, 7, 1, 12, tzinfo=dt.timezone.utc)
     assert ops.fetch().added == [(D(2026, 6, 1), D(2026, 6, 30))]  # the cash joins
-    with Database.open(ledger.data_db, ledger.exports_db, ledger.database_key) as db:
-        stored = [db.period_lines(p.id) for p in db.periods()]
-    for lines, path in zip(stored, months.values()):
-        statement = parse_statement(path)
-        expected = [(r.date, r.amount, r.description, r.reference)
-                    for result in reconcile(statement, convert(statement)) for r in result.rows]
-        assert [(l.date, l.amount, l.description, l.reference) for l in lines] == expected
+    ops.set_xero_dates(dict.fromkeys(ops.status().to_ask, D(2026, 4, 30)))
+    for (start, end), path in zip([(D(2026, 5, 1), D(2026, 5, 31)), (D(2026, 6, 1), D(2026, 6, 30))],
+                                  months.values()):
+        exported = ops.export(end=end)
+        expected = _one_shot(path)
+        for file in exported.files:
+            got = [(r[0], Decimal(r[1]), r[3], r[4]) for r in _rows(file.path)]
+            want = [(str(r.date), r.amount, r.description, r.reference)
+                    for r in expected[file.currency].rows]
+            # The same rows; the rounding line may differ by the cents carried across months.
+            assert [g for g in got if g[3] != "ROUNDING"] == [w for w in want if w[3] != "ROUNDING"]
+            assert sum(g[1] for g in got) == _cents(expected[file.currency].ending_cash) - _cents(
+                expected[file.currency].starting_cash)
+
+
+@pytest.mark.skipif(not _real(_YEAR_AND_JUNE), reason="no real year and June reports in examples/flex")
+def test_a_first_run_exports_only_the_part_xero_lacks(store, tmp_path):
+    """The bug that planning step 6 found (plan 2026-12-01): a first run whose year-long period
+    holds the Xero date exported the whole year's MTM. Now it exports exactly June's."""
+    reports = _real(_YEAR_AND_JUNE)
+    ops, _ = _real_ops(store, tmp_path, {"20250701_20260630": reports["20250701_20260630"]},
+                       dt.datetime(2026, 7, 1, 12, tzinfo=dt.timezone.utc))
+    ops.fetch(start=D(2025, 7, 1))
+    ops.set_xero_dates(dict.fromkeys(ops.status().to_ask, D(2026, 5, 31)))
+    exported = ops.export()  # monthly: June 2026
+    june = _one_shot(reports["20260601_20260630"])
+    for file in exported.files:
+        got_mtm = [Decimal(r[1]) for r in _rows(file.path) if r[4] == "MTM"]
+        want_mtm = [r.amount for r in june[file.currency].rows if r.reference == "MTM"]
+        assert got_mtm == want_mtm, file.currency
+        assert _total(file.path) == _cents(june[file.currency].ending_cash) - _cents(
+            june[file.currency].starting_cash)
 
 
 # --- Status -----------------------------------------------------------------------------
@@ -433,7 +590,8 @@ def test_status(ops):
     status = ops.status()
     assert (status.name, status.first, status.last, status.periods, status.set_up) == (
         "My IBKR", YEAR_BEFORE, THURSDAY, 1, True)
-    assert status.to_ask == ["USD"] and status.pending == []
+    assert status.to_ask == ["USD"] and status.exported_through == {}
+    assert (status.granularity, status.next_period) == ("monthly", (D(2026, 11, 1), D(2026, 11, 30)))
 
 
 def test_documents_folder_exists():

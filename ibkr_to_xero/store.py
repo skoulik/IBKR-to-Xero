@@ -41,7 +41,6 @@ LEDGER_LOCK = "ledger.lock"
 LEDGER_SETTINGS = "ledger.enc"
 ORIGINALS = "originals"
 DATA_DB = "data.db"
-EXPORTS_DB = "exports.db"
 
 DEFAULT_GST_RATE = gst.DEFAULT_RATE  # Australia's; a ledger setting (D57)
 
@@ -115,9 +114,17 @@ class LedgerEntry:
     accounts: tuple[str, ...] = ()
 
 
+GRANULARITIES = ("monthly", "weekly", "flexible")
+
+
 @dataclass(frozen=True)
 class LedgerSettings:
-    """What `ledger.enc` holds (D9, D12, D20, D57).
+    """What `ledger.enc` holds (D9, D12, D20, D57, D72, D73).
+
+    exported_through: per currency, the last report date exported — at first
+    the last date already in Xero, or None for nothing there yet (D12). It is
+    the one record that cannot be rebuilt from the originals (D73).
+    xero_balances: Xero's balance on that first date, where the user gave it.
 
     Implements: AD-100
     """
@@ -125,8 +132,10 @@ class LedgerSettings:
     flex_token: str = ""
     flex_query_id: str = ""
     accounts: dict[str, str] = field(default_factory=dict)  # IB account -> base currency
-    currencies: dict[str, dt.date | None] = field(default_factory=dict)  # -> last date in Xero
+    exported_through: dict[str, dt.date | None] = field(default_factory=dict)
+    xero_balances: dict[str, Decimal] = field(default_factory=dict)
     gst_rate: Decimal = DEFAULT_GST_RATE
+    granularity: str = "monthly"
 
 
 class _Lock:
@@ -504,11 +513,6 @@ class Ledger:
         return self.folder / DATA_DB
 
     @property
-    def exports_db(self) -> Path:
-        """Implements: AD-102"""
-        return self.folder / EXPORTS_DB
-
-    @property
     def database_key(self) -> str:
         """Implements: AD-102"""
         return vault.database_key(self._store._key)
@@ -610,11 +614,13 @@ def _settings_to_json(settings: LedgerSettings) -> dict:
         "flex_token": settings.flex_token,
         "flex_query_id": settings.flex_query_id,
         "accounts": dict(settings.accounts),
-        "currencies": {
+        "exported_through": {
             code: None if date is None else date.isoformat()
-            for code, date in settings.currencies.items()
+            for code, date in settings.exported_through.items()
         },
+        "xero_balances": {code: str(amount) for code, amount in settings.xero_balances.items()},
         "gst_rate": str(settings.gst_rate),
+        "granularity": settings.granularity,
     }
 
 
@@ -625,7 +631,8 @@ def _settings_from_json(document: dict) -> LedgerSettings:
     token = document.get("flex_token", defaults.flex_token)
     query_id = document.get("flex_query_id", defaults.flex_query_id)
     accounts = document.get("accounts", {})
-    currencies = document.get("currencies", {})
+    exported = document.get("exported_through", {})
+    balances = document.get("xero_balances", {})
     if not (isinstance(token, str) and isinstance(query_id, str)):
         raise ValueError("the Flex token or query ID is not text")
     if not isinstance(accounts, dict) or not all(
@@ -633,18 +640,29 @@ def _settings_from_json(document: dict) -> LedgerSettings:
         for a, c in accounts.items()
     ):
         raise ValueError("an account's base currency is not a currency code")
-    if not isinstance(currencies, dict) or not all(
-        _CURRENCY.fullmatch(c) and (d is None or isinstance(d, str)) for c, d in currencies.items()
+    if not isinstance(exported, dict) or not all(
+        _CURRENCY.fullmatch(c) and (d is None or isinstance(d, str)) for c, d in exported.items()
     ):
         raise ValueError("a currency's date is not a date")
+    if not isinstance(balances, dict) or not all(
+        _CURRENCY.fullmatch(c) and isinstance(b, str) for c, b in balances.items()
+    ):
+        raise ValueError("a currency's Xero balance is not an amount")
     rate = document.get("gst_rate")
     gst_rate = defaults.gst_rate if rate is None else Decimal(rate)
     if not (isinstance(rate, (str, type(None))) and 0 <= gst_rate < 1):
         raise ValueError(f"not a GST rate: {rate!r}")
+    granularity = document.get("granularity", defaults.granularity)
+    if granularity not in GRANULARITIES:
+        raise ValueError(f"not a granularity: {granularity!r}")
     return LedgerSettings(
         flex_token=token,
         flex_query_id=query_id,
         accounts=dict(accounts),
-        currencies={c: None if d is None else dt.date.fromisoformat(d) for c, d in currencies.items()},
+        exported_through={
+            c: None if d is None else dt.date.fromisoformat(d) for c, d in exported.items()
+        },
+        xero_balances={c: Decimal(b) for c, b in balances.items()},
         gst_rate=gst_rate,
+        granularity=granularity,
     )

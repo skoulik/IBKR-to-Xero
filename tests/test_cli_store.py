@@ -12,6 +12,7 @@ from decimal import Decimal
 import pytest
 
 from ibkr_to_xero import cli, store_cli, vault
+from ibkr_to_xero.model import fmt_number
 from ibkr_to_xero.store import Store
 from ibkr_to_xero.store_cli import Terminal
 
@@ -110,20 +111,37 @@ def test_a_store_not_remembered_asks_for_the_password(run):
 
 def test_the_first_fetch_asks_the_xero_dates_and_fetches_back(run, fake):
     _add(run)
-    code, text = run("fetch", answers=["", "2025-06-30"])  # one by one; USD
+    code, text = run("fetch", answers=["", "2025-06-30", ""])  # one by one; USD; no balance
     assert code == 0, text
     assert "fetched 2025-11-20 to 2026-11-19" in text
     assert "fetched 2025-07-01 to 2025-11-19" in text
     code, text = run("status")
-    assert "USD: in Xero up to 2025-06-30" in text and "2025-07-01 to 2026-11-19" in text
+    assert "USD: exported up to 2025-06-30" in text and "2025-07-01 to 2026-11-19" in text
+    assert "exports monthly; the next period, 2026-11-01 to 2026-11-30" in text
 
 
 def test_nothing_in_xero_yet_takes_a_start_date(run):
     _add(run)
-    code, text = run("fetch", answers=["", "none", "2026-07-01"])
+    code, text = run("fetch", answers=["", "none", "2026-07-01", ""])
     assert code == 0, text
     code, text = run("status")
-    assert "USD: in Xero up to 2026-06-30" in text
+    assert "USD: exported up to 2026-06-30" in text
+
+
+def test_xeros_balance_is_checked_when_given(run, fake):
+    _add(run)
+    reported = [e for e in fake.events if e.reported <= D(2026, 11, 13)]
+    cash = Decimal(1000) + sum(e.amount for e in reported)
+    code, text = run("fetch", answers=["2026-11-13", str(cash)])
+    assert code == 0 and f"USD: Xero's {fmt_number(cash)} on 2026-11-13 matches IBKR" in text
+
+
+def test_a_xero_balance_that_differs_is_shown(run, fake):
+    _add(run)
+    reported = [e for e in fake.events if e.reported <= D(2026, 11, 13)]
+    cash = Decimal(1000) + sum(e.amount for e in reported)
+    code, text = run("fetch", answers=["2026-11-13", str(cash + 2)])
+    assert code == 0 and "differs from IBKR's" in text and "by 2" in text
 
 
 def test_without_a_terminal_the_dates_wait(run):
@@ -134,57 +152,81 @@ def test_without_a_terminal_the_dates_wait(run):
     assert code == 2 and "no terminal" in text.lower()
 
 
-def test_export_then_confirm(run, tmp_path):
+def test_export_moves_on_and_has_nothing_more(run, tmp_path):
     _add(run)
-    run("fetch", answers=["2026-11-13"])
+    run("fetch", answers=["2026-11-13", ""])
+    assert run("account", "granularity", "My IBKR", "flexible")[0] == 0
     code, text = run("export")
     assert code == 0, text
     folder = tmp_path / "exports" / "My IBKR"
     (export,) = folder.iterdir()
+    assert export.name.endswith(" 2026-11-14 to 2026-11-19")
     assert (export / "My IBKR USD.csv").exists() and "My IBKR USD.csv: 4 transactions" in text
-    code, text = run("export", interactive=False)  # a pending file needs an answer
-    assert code == 2 and "ibkr2xero confirm" in text and "No output files were written." in text
-    code, text = run("confirm", answers=["y"])
-    assert code == 0 and "imported into Xero?" in text
     code, text = run("export")
     assert code == 0 and "Nothing to export" in text
 
 
-def test_an_export_asks_about_pending_files_first(run, tmp_path):
+def test_monthly_waits_for_the_month_to_close(run):
     _add(run)
-    run("fetch", answers=["2026-11-13"])
+    run("fetch", answers=["2026-11-13", ""])
+    code, text = run("export")
+    assert code == 0 and "once IBKR closes 2026-11-30" in text
+
+
+def test_exporting_a_range_again_asks_first(run, tmp_path):
+    _add(run)
+    run("fetch", answers=["2026-11-13", ""])
+    run("account", "granularity", "My IBKR", "flexible")
     run("export")
-    code, text = run("export", answers=["n"])
-    assert code == 0 and "Before exporting: 1 exported file(s)" in text
+    code, text = run("export", "--from", "2026-11-14", "--to", "2026-11-19", answers=["n"])
+    assert code == 0 and "into Xero twice" in text and "Nothing exported." in text
+    code, text = run("export", "--from", "2026-11-14", "--to", "2026-11-19", interactive=False)
+    assert code == 2 and "has to be confirmed" in text
+    code, text = run("export", "--from", "2026-11-14", "--to", "2026-11-19", answers=["y"])
+    assert code == 0 and "repeats an export for USD" in text
     assert len(list((tmp_path / "exports" / "My IBKR").iterdir())) == 2
 
 
 def test_a_refetch_is_kept_on_request(run, fake):
     _add(run)
-    run("fetch", answers=["2026-11-13"])
+    run("fetch", answers=["2026-11-13", ""])
+    run("account", "granularity", "My IBKR", "flexible")
     run("export")
-    run("confirm", answers=["y"])
     next(e for e in fake.events if e.date == D(2026, 11, 18)).amount = Decimal("-2")
     code, text = run("refetch", "--from", "2026-11-18", "--to", "2026-11-19", answers=["y"])
     assert code == 0, text
-    assert "changed USD 2026-11-18 -1.5 FEE 20261118 -> 2026-11-18 -2 FEE 20261118" in text
-    assert "Already exported, so correct these in Xero by hand" in text
+    assert ("changed USD 2026-11-18 -1.5 FEE 20261118 -> 2026-11-18 -2 FEE 20261118 (exported)"
+            in text)
+    assert "correct these in Xero by hand if they were imported" in text
 
 
 def test_a_refetch_with_nothing_changed_keeps_nothing(run):
     _add(run)
-    run("fetch", answers=["2026-11-13"])
+    run("fetch", answers=["2026-11-13", ""])
     code, text = run("refetch", "--from", "2026-11-18", "--to", "2026-11-19")
     assert code == 0 and "Nothing has changed at IBKR; nothing kept." in text
 
 
-def test_re_export_and_its_arguments(run):
+def test_the_balance_at_a_day(run, fake):
     _add(run)
-    run("fetch", answers=["2026-11-13"])
-    code, text = run("export", "--again", "--from", "2026-11-02", "--to", "2026-11-06")
-    assert code == 0 and "5 transactions" in text
-    code, text = run("export", "--again", "--from", "2026-11-02")
-    assert code == 2 and "--from and --to" in text
+    run("fetch", answers=["2026-11-13", ""])
+    code, text = run("balance", "--date", "2026-11-13")
+    reported = [e for e in fake.events if e.reported <= D(2026, 11, 13)]
+    cash = Decimal(1000) + sum(e.amount for e in reported)
+    assert code == 0 and "IBKR's cash at the end of 2026-11-13:" in text
+    assert f"USD {fmt_number(cash)}" in text
+    code, text = run("balance", "--date", "2030-01-01")
+    assert code == 2 and "a balance is known from" in text
+
+
+def test_the_gst_rate_and_the_granularity_are_set(run):
+    _add(run)
+    assert run("account", "gst", "My IBKR", "15")[0] == 0
+    assert run("account", "granularity", "My IBKR", "weekly")[0] == 0
+    settings = Store.open(run.folder).find_ledger("My IBKR").settings()
+    assert (settings.gst_rate, settings.granularity) == (Decimal("0.15"), "weekly")
+    assert run("account", "gst", "My IBKR", "lots")[0] == 2
+    assert run("account", "granularity", "My IBKR", "daily")[0] == 2
 
 
 def test_accounts_rename_remove_and_choose(run):

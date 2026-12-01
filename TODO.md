@@ -24,11 +24,11 @@ store, from which whatever has not been exported yet is exported (M-FLEX). How i
 - [ ] **M-FLEX — Flex fetch into a local store** ([plan](planning/2026-11-11-flex-store-plan.md)).
       Steps 1–5 are done: the typed model, the Flex front end and validator, the Flex
       client, the store, and the CLI's commands over it.
-  - [ ] Step 6 ([plan](planning/2026-12-01-gui-store-plan.md)). First 6a: exports read only
-        the database, cover report dates and keep only the last date exported; MTM dated from
-        the Statement of Funds; a balance at a date. This also fixes a first run exporting a
-        year's MTM and rounding that Xero partly holds. Then 6b, the GUI, and a release; the
-        README's section on fetching comes with it.
+  - [ ] Step 6 ([plan](planning/2026-12-01-gui-store-plan.md)). 6a is done: exports read
+        only the database, cover report dates and keep only the last date exported; MTM is
+        dated from the Statement of Funds; a balance at a date. It also fixed a first run
+        exporting a year's MTM and rounding that Xero partly holds. Next, 6b: the GUI, then a
+        release; the README's section on fetching comes with it.
   - [ ] Before that release: the GUI and the CLI in one folder over shared files
         ([D56](planning/2026-11-14-earlier-decisions.md#d56); AD-069, AD-076, AD-077);
         `keyring` checked in the frozen build on both platforms — `ibkr2xero password
