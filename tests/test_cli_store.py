@@ -7,6 +7,8 @@ Implements: AD-129, AD-135, AD-136, AD-137
 from __future__ import annotations
 
 import datetime as dt
+import os
+import sys
 from decimal import Decimal
 
 import pytest
@@ -150,6 +152,14 @@ def test_without_a_terminal_the_dates_wait(run):
     assert code == 0 and "Not asked, with no terminal" in text
     code, text = run("export", interactive=False)
     assert code == 2 and "no terminal" in text.lower()
+
+
+def test_the_null_device_is_no_terminal(monkeypatch):
+    """On Windows isatty() is true of NUL, and a command run with its input from it waited
+    forever at a password prompt nobody could see (2026-12-02)."""
+    with open(os.devnull) as null:
+        monkeypatch.setattr(sys, "stdin", null)
+        assert not Terminal().interactive
 
 
 def test_export_moves_on_and_has_nothing_more(run, tmp_path):

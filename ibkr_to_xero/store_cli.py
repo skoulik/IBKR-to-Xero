@@ -47,6 +47,35 @@ class NeedsTerminal(Exception):
     """A question has to be asked, and there is no terminal to ask it on."""
 
 
+def _stdin_is_terminal() -> bool:
+    """Whether questions can be asked on standard input.
+
+    `isatty()` is not enough on Windows: it is true of `NUL`, and a command run with its
+    input from it - by a scheduled task, a script - waited forever at a password prompt
+    nobody could see, getpass reading the console directly. There only a console counts,
+    and `GetConsoleMode` succeeds on nothing else.
+
+    Implements: AD-137
+    """
+    stdin = sys.stdin
+    if stdin is None or not stdin.isatty():
+        return False
+    if sys.platform != "win32":
+        return True
+    import ctypes
+    import msvcrt
+    from ctypes import wintypes
+
+    try:
+        handle = msvcrt.get_osfhandle(stdin.fileno())
+    except (OSError, ValueError):
+        return False
+    get_mode = ctypes.WinDLL("kernel32").GetConsoleMode
+    get_mode.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
+    get_mode.restype = wintypes.BOOL
+    return bool(get_mode(handle, ctypes.byref(wintypes.DWORD())))
+
+
 class Terminal:
     """Where questions are asked and answers read; tests replace it.
 
@@ -55,7 +84,7 @@ class Terminal:
 
     @property
     def interactive(self) -> bool:
-        return sys.stdin is not None and sys.stdin.isatty()
+        return _stdin_is_terminal()
 
     def ask(self, prompt: str) -> str:
         return input(prompt)
