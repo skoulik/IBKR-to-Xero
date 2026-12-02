@@ -21,20 +21,8 @@ store, from which whatever has not been exported yet is exported (M-FLEX). How i
 
 ## Open
 
-- [ ] **M-FLEX — Flex fetch into a local store** ([plan](planning/2026-11-11-flex-store-plan.md)).
-      Steps 1–5 are done: the typed model, the Flex front end and validator, the Flex
-      client, the store, and the CLI's commands over it.
-  - [ ] Step 6 ([plan](planning/2026-12-01-gui-store-plan.md)). 6a is done: exports read
-        only the database, cover report dates and keep only the last date exported; MTM is
-        dated from the Statement of Funds; a balance at a date. It also fixed a first run
-        exporting a year's MTM and rounding that Xero partly holds. 6b's window is done: a tab
-        per account with *Fetch* and *Export*, the balance at a date, the first run's
-        questions, and the store's settings. The GUI and the CLI share one folder
-        ([D56](planning/2026-11-14-earlier-decisions.md#d56)), and in those frozen builds,
-        on both platforms, a real store was made, fetched and its key remembered. The README
-        is an introduction, the user's documentation [docs/](docs/). Next, v0.3.0.
-  - [ ] Now the GUI's live checks are done: delete the local `examples/flex-prototype/`, whose
-        `flexfetch.py` reads the token for them.
+- [ ] **After M-FLEX:** delete the local `examples/flex-prototype/`, whose `flexfetch.py` read
+      the token for the live checks, now done.
 - [ ] **Waiting on real data** — each built when an example arrives:
   - Multi-account Flex reports ([D20](planning/2026-11-11-flex-store-plan.md#d20));
     rejected until then.
@@ -82,3 +70,10 @@ store, from which whatever has not been exported yet is exported (M-FLEX). How i
   Inno Setup installer for Windows; identifiers on `com.skoulik`; the tests on every push to
   `main` and every pull request, on Linux, macOS and Windows.
 - **v0.2.0** published 2026-11-11.
+- **M-FLEX** — Flex reports fetched into an encrypted local store, exported by report date
+  ([plan](planning/2026-11-11-flex-store-plan.md), step 6's
+  [plan](planning/2026-12-01-gui-store-plan.md)): the Flex front end and client, the store,
+  the CLI's commands over it, and a window with a tab per account; the GUI and the CLI in one
+  installed folder ([D56](planning/2026-11-14-earlier-decisions.md#d56)); the user's
+  documentation in [docs/](docs/).
+- **v0.3.0** published 2026-12-02.
