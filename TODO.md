@@ -21,8 +21,6 @@ store, from which whatever has not been exported yet is exported (M-FLEX). How i
 
 ## Open
 
-- [ ] **After M-FLEX:** delete the local `examples/flex-prototype/`, whose `flexfetch.py` read
-      the token for the live checks, now done.
 - [ ] **Waiting on real data** — each built when an example arrives:
   - Multi-account Flex reports ([D20](planning/2026-11-11-flex-store-plan.md#d20));
     rejected until then.
