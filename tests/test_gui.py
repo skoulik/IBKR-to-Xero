@@ -18,7 +18,21 @@ pytest.importorskip("PySide6")
 # and the test would then fail on the missing qtbot fixture instead of skipping.
 pytest.importorskip("pytestqt.plugin")
 
+from PySide6.QtCore import QSize  # noqa: E402
+
 from ibkr_to_xero.gui import ConvertPage  # noqa: E402
+from ibkr_to_xero.gui import window as main_window  # noqa: E402
+
+
+@pytest.mark.parametrize(("platform", "inset"), [("darwin", True), ("win32", False)])
+def test_the_app_icon_keeps_apples_margin_on_macos_only(qtbot, monkeypatch, platform, inset):
+    """macOS draws the Dock icon without padding, so the icon the app hands it must leave
+    Apple's margin (25 px at 256 px), as the bundle's .icns does; Windows' bleeds."""
+    monkeypatch.setattr(main_window.sys, "platform", platform)
+    image = main_window.app_icon().pixmap(QSize(256, 256)).toImage()
+    assert not image.isNull()
+    edge = image.pixelColor(12, 128).alpha()  # inside the margin, halfway down the left side
+    assert (edge == 0) is inset
 
 
 def test_gui_conversion_reaches_done(statement_csv, tmp_path, qtbot):

@@ -14,7 +14,8 @@ this script nor Pillow:
     assets/ibkr-to-xero.png          1024px, for documentation
     assets/ibkr-to-xero.ico          Windows: executables and the installer
     assets/ibkr-to-xero.icns         macOS: the .app bundle
-    ibkr_to_xero/resources/app-icon.png  runtime window/dock icon
+    ibkr_to_xero/resources/app-icon.png        runtime window/taskbar icon
+    ibkr_to_xero/resources/app-icon-macos.png  runtime Dock icon, inset as the .icns
 
 Regenerate with:  python packaging/create_icon.py
 """
@@ -41,7 +42,9 @@ ICO_SIZES = (16, 24, 32, 48, 64, 128, 256)
 ICNS_SIZES = (16, 32, 64, 128, 256, 512, 1024)
 
 # macOS draws app icons without adding padding, so the tile is inset to match
-# Apple's template (a 824px tile on a 1024px canvas). Windows icons bleed.
+# Apple's template (a 824px tile on a 1024px canvas) - in the .icns, and in the
+# icon the window hands the Dock at run time, which replaces the bundle's.
+# Windows icons bleed.
 ICNS_MARGIN = 100 / 1024
 
 
@@ -117,6 +120,7 @@ def main() -> None:
     master = render(1024)
     master.save(ASSETS / "ibkr-to-xero.png")
     render(256).save(PACKAGE_RESOURCES / "app-icon.png")
+    render(256, margin=ICNS_MARGIN).save(PACKAGE_RESOURCES / "app-icon-macos.png")
 
     # Pillow reuses a provided image whenever it matches a requested size, so
     # each entry below is drawn for its own size rather than scaled down.
@@ -126,7 +130,7 @@ def main() -> None:
     icns = [render(size, margin=ICNS_MARGIN) for size in ICNS_SIZES]
     icns[-1].save(ASSETS / "ibkr-to-xero.icns", append_images=icns[:-1])
 
-    print(f"wrote {ASSETS}/ibkr-to-xero.{{png,ico,icns}} and {PACKAGE_RESOURCES}/app-icon.png")
+    print(f"wrote {ASSETS}/ibkr-to-xero.{{png,ico,icns}} and {PACKAGE_RESOURCES}/app-icon{{,-macos}}.png")
 
 
 if __name__ == "__main__":

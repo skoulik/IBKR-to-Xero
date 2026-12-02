@@ -89,8 +89,14 @@ def cog_icon(color: QColor, size: int = 64) -> QIcon:
 
 
 def app_icon() -> QIcon:
-    """The window/dock icon, shipped as package data (see packaging/create_icon.py)."""
-    icon = resources.files("ibkr_to_xero") / "resources" / "app-icon.png"
+    """The window and taskbar icon, shipped as package data (packaging/create_icon.py).
+
+    On macOS the application's icon is the Dock's, replacing the bundle's, and macOS
+    draws it without padding: the Mac gets the tile inset on Apple's grid, as in the
+    .icns, where a full-bleed one stood a fifth larger than every other app's.
+    """
+    name = "app-icon-macos.png" if sys.platform == "darwin" else "app-icon.png"
+    icon = resources.files("ibkr_to_xero") / "resources" / name
     with resources.as_file(icon) as path:
         return QIcon(str(path)) if path.is_file() else QIcon()
 
